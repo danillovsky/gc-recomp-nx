@@ -282,9 +282,10 @@ int main(int argc, char** argv) {
     // "cp_sync_break = 1": the FIFO breakpoint interrupt at the write that reaches it, as before
     // (the game then waits in its handler for the whole of the GX thread's frame).
     if (setting(folder + "/settings.ini", "cp_sync_break", false)) setenv("GCRT_CP_SYNC_BREAK", "1", 1);
-    // "cp_sync_counters = 1": a read of the CP's performance counters waits for the GX thread, as
-    // before (the game reads them at the end of every frame and waited there for the whole frame).
-    if (setting(folder + "/settings.ini", "cp_sync_counters", false)) setenv("GCRT_CP_SYNC_COUNTERS", "1", 1);
+    // "cp_sync_counters = 0": a read of the CP's performance counters returns without waiting for
+    // the GX thread (the game reads them at the end of every frame). Faster by under 1 fps, and it
+    // showed black walls on the Switch, so the wait is the default.
+    if (!setting(folder + "/settings.ini", "cp_sync_counters", true)) setenv("GCRT_CP_SYNC_COUNTERS", "0", 1);
     // "gx_copy_lists = 1": every display list called is copied before it is decoded, as before
     // (it is now decoded where it is in the game's memory).
     if (setting(folder + "/settings.ini", "gx_copy_lists", false)) setenv("GCRT_GX_COPY_LISTS", "1", 1);

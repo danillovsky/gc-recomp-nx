@@ -217,7 +217,7 @@ index 3876b51..bee4dd4 100644
  
  // Command line:
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index 1401fbe..f3e7571 100644
+index 1401fbe..d89a139 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -7,6 +7,9 @@
@@ -239,7 +239,12 @@ index 1401fbe..f3e7571 100644
  #include <array>
  #include <atomic>
  #include <chrono>
-@@ -55,10 +60,21 @@ namespace {
+@@ -52,13 +57,26 @@
+ 
+ namespace gcrt {
+ namespace {
++// Draws Starlet rejected before submission since the last statistics line (GX thread counts).
++std::atomic<unsigned long long> rejected_draws{0};
  
  namespace sg = starlet::gx;
  
@@ -262,7 +267,7 @@ index 1401fbe..f3e7571 100644
  }
  // Starlet's GL submission thread, recorded when it binds the context.
  std::atomic<bool> gl_known{false};
-@@ -66,14 +82,25 @@ pthread_t gl_pthread;
+@@ -66,14 +84,25 @@ pthread_t gl_pthread;
  clockid_t gl_clock;
  std::uint64_t gl_cpu_ns() {
      if (!gl_known) return 0;
@@ -290,7 +295,7 @@ index 1401fbe..f3e7571 100644
  }
  
  // Time the guest thread spends decoding and drawing the GX stream.
-@@ -201,7 +228,7 @@ void event(const SDL_Event& e) {
+@@ -201,7 +230,7 @@ void event(const SDL_Event& e) {
  void frame(SDL_Window* window) {
      if (!ready) return;
      int w = 0, h = 0;
@@ -299,7 +304,7 @@ index 1401fbe..f3e7571 100644
      glBindFramebuffer(GL_FRAMEBUFFER, 0);
      static bool failed = false;
      {
-@@ -253,6 +280,43 @@ public:
+@@ -253,6 +282,43 @@ public:
      std::string efb_dump;
      unsigned copies = 0;
      void draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
@@ -343,7 +348,26 @@ index 1401fbe..f3e7571 100644
          try {
              r_.draw_direct(state, d, memory, sg::TextureCmprModel::gx_candidate_v1);
          } catch (const std::exception& e) {
-@@ -375,7 +439,13 @@ struct Display {
+@@ -260,11 +326,18 @@ public:
+             // is logged with its state. A failed GL context ends the run.
+             static const bool strict = std::getenv("GCRT_GX_STRICT") != nullptr;
+             const bool fatal_error = r_.failed();
++            rejected_draws.fetch_add(1, std::memory_order_relaxed);
+             if (rejected_[e.what()]++ && !strict && !fatal_error) return;
+             log("draw failed: %s\n", e.what());
+             log("  xf channels %u: %08x %08x %08x %08x, texgens %u, normal mode %u, matrix %u\n", state.xf(0x1009),
+                 state.xf(0x100e), state.xf(0x100f), state.xf(0x1010), state.xf(0x1011), state.xf(0x103f),
+                 unsigned(d.layout.normal.mode), state.matrix_index(0));
++            {
++                float v[6];
++                for (unsigned i = 0; i < 6; ++i) { const std::uint32_t w = state.xf(static_cast<std::uint16_t>(0x101a + i)); std::memcpy(&v[i], &w, 4); }
++                log("  viewport xf %g %g %g %g %g %g; scissor bp %06x %06x offset %06x; primitive %02x, %u vertices\n", v[0], v[1], v[2],
++                    v[3], v[4], v[5], state.bp(0x20), state.bp(0x21), state.bp(0x59), unsigned(d.primitive), unsigned(d.vertex_count));
++            }
+             for (unsigned l = 0; l < 8; ++l)
+                 log("  light %u: color %08x pos %08x %08x %08x\n", l, state.xf(static_cast<std::uint16_t>(0x603 + l * 16)),
+                     state.xf(static_cast<std::uint16_t>(0x60a + l * 16)), state.xf(static_cast<std::uint16_t>(0x60b + l * 16)),
+@@ -375,7 +448,13 @@ struct Display {
                                    windowed ? 480 : 0, flags);
          if (window) gl = SDL_GL_CreateContext(window);
          if (!gl) fatal("cannot create an OpenGL ES 3.1 context: %s", SDL_GetError());
@@ -358,7 +382,7 @@ index 1401fbe..f3e7571 100644
      }
  };
  
-@@ -405,11 +475,17 @@ struct Pads {
+@@ -405,11 +484,17 @@ struct Pads {
      std::uint64_t start = now_ns();
  
      // GameCube places on the handheld: A south, B west, X east, Y north; L the left shoulder or
@@ -377,7 +401,7 @@ index 1401fbe..f3e7571 100644
          m.a = bit(Input::south);
          m.b = bit(Input::west);
          m.x = bit(Input::east);
-@@ -427,8 +503,63 @@ struct Pads {
+@@ -427,8 +512,63 @@ struct Pads {
          m.trigger_right = {true, false};
          m.main_stick = {starlet::host::StickResponse::Shape::axial, 3932, false, 32768.f, false, 100};
          m.c_stick = m.main_stick;
@@ -441,7 +465,7 @@ index 1401fbe..f3e7571 100644
      std::unique_ptr<starlet::host::Controllers> controllers;
      // SDL's controller state changes only when events are pumped (once per field, in the
      // retrace handler), so the port 0 state is sampled there instead of on every SI poll.
-@@ -481,6 +612,17 @@ struct Pads {
+@@ -481,6 +621,17 @@ struct Pads {
          if (keys[SDL_SCANCODE_RIGHT]) p.stick_x = 228;
          if (keys[SDL_SCANCODE_UP]) p.stick_y = 228;
          if (keys[SDL_SCANCODE_DOWN]) p.stick_y = 28;
@@ -459,7 +483,7 @@ index 1401fbe..f3e7571 100644
          p.buttons = b;
          return p;
      }
-@@ -511,7 +653,7 @@ std::uint32_t be32(const std::uint8_t* p) {
+@@ -511,7 +662,7 @@ std::uint32_t be32(const std::uint8_t* p) {
  // A bar across the middle of the screen, filled to the given fraction.
  void draw_progress(SDL_Window* window, double fraction) {
      int w = 0, h = 0;
@@ -468,7 +492,7 @@ index 1401fbe..f3e7571 100644
      glBindFramebuffer(GL_FRAMEBUFFER, 0);
      glDisable(GL_SCISSOR_TEST);
      glClearColor(0.02f, 0.02f, 0.05f, 1.0f);
-@@ -561,6 +703,17 @@ void prepare_programs(sg::GlesRenderer& renderer, SDL_Window* window) {
+@@ -561,6 +712,17 @@ void prepare_programs(sg::GlesRenderer& renderer, SDL_Window* window) {
      renderer.build_programs_in_background();
  }
  
@@ -486,7 +510,7 @@ index 1401fbe..f3e7571 100644
  // The game's code from the player's disc: cache/<ID>.gcbe while it was made from this
  // disc's executable by this translator, otherwise translated now with a progress bar.
  bool translated_program(SDL_Window* window, const GameInfo& game, const std::string& disc_path,
-@@ -581,9 +734,17 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -581,9 +743,17 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
      }
      std::uint8_t sha1[20];
      std::vector<std::uint8_t> module_key = gcr::module_key(module_files);
@@ -505,7 +529,7 @@ index 1401fbe..f3e7571 100644
      log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
      if (!cached) {
          gcbe::Request request;
-@@ -622,10 +783,15 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -622,10 +792,15 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
              error = "cannot translate the game's code: " + failure;
              return false;
          }
@@ -521,7 +545,7 @@ index 1401fbe..f3e7571 100644
      }
      char message[256];
      gcbe_program* loaded = gcbe_load(path.c_str(), message, sizeof message);
-@@ -644,6 +810,9 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -644,6 +819,9 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
  } // namespace
  
  int run_frontend(const GameInfo& game, int argc, char** argv) {
@@ -531,7 +555,7 @@ index 1401fbe..f3e7571 100644
      if (argc < 4) {
          std::fprintf(stderr, "usage: %s DISC SAVES SHADER_CACHE [--seconds S] [--capture DIR] [--capture-every N] "
                               "[--windowed] [--input SCRIPT] [--nav PLAN [--nav-record FILE]] [--profile]\n", argv[0]);
-@@ -713,7 +882,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -713,7 +891,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      Display display(game.title, windowed);
      log("%s: GL renderer %s, %s\n", game.title, glGetString(GL_RENDERER), glGetString(GL_VERSION));
      int width = 0, height = 0;
@@ -540,7 +564,7 @@ index 1401fbe..f3e7571 100644
      log("Display: %dx%d\n", width, height);
      // The game's code: compiled in, or translated from the disc before the renderer takes
      // the GL context to its submission thread.
-@@ -734,6 +903,21 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -734,14 +912,53 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
@@ -562,7 +586,13 @@ index 1401fbe..f3e7571 100644
      if (game.queued_tasks) limits.queued_tasks = game.queued_tasks;
      limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
      // Recompiled code writes guest RAM without telling the renderer.
-@@ -742,6 +926,25 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     limits.direct.stamp_resident_copies = true;
++    // The game draws its small 3D HUD views (the castle's map in the corner) through viewports that
++    // sit between pixels, with the scissor a pixel past them. GL takes whole pixels and clips at the
++    // viewport: each edge moves at most half a pixel.
++    limits.direct.fractional_viewport = sg::FractionalViewport::round;
++    limits.direct.guard_band = sg::GuardBand::clip_to_viewport;
+     // Token handlers test single pixels (Sunshine: Mario's visibility marker, the sun's depth).
      limits.direct.snapshot_scale = 1;
      limits.direct.program_cache = cache;
      limits.direct.program_lists = {cache + "/programs.list"};
@@ -588,7 +618,7 @@ index 1401fbe..f3e7571 100644
      // The port's list of the game's programs, prebuilt at first launch.
      if (const std::string shipped = shipped_program_list(); !shipped.empty()) limits.direct.program_lists.push_back(shipped);
      static sg::GlesRenderer renderer(limits);
-@@ -760,7 +963,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -760,7 +977,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          }
          if (!path.empty()) {
              int w = 0, h = 0;
@@ -597,7 +627,7 @@ index 1401fbe..f3e7571 100644
              std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * h * 4);
              glBindFramebuffer(GL_FRAMEBUFFER, 0);
              glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-@@ -773,7 +976,10 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -773,7 +990,10 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          }
          SDL_GL_SwapWindow(display.window);
      });
@@ -609,7 +639,7 @@ index 1401fbe..f3e7571 100644
      static StarletRenderer adapter(renderer, game.efb_height);
      if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
      StarletOptions gx;
-@@ -795,7 +1001,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -795,7 +1015,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  #endif
                                        if (!gl_known) {
                                            gl_pthread = pthread_self();
@@ -619,7 +649,7 @@ index 1401fbe..f3e7571 100644
                                            gl_known = true;
                                        }
                                    },
-@@ -856,7 +1064,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -856,7 +1078,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              ++stats.captures;
          }
          int dw = 0, dh = 0;
@@ -628,7 +658,27 @@ index 1401fbe..f3e7571 100644
          // Presentation follows the commands queued so far, on the renderer's thread.
          gx_post([vi_xfb = xfb, dw, dh] {
              std::uint64_t t = thread_cpu_ns();
-@@ -954,6 +1162,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -914,7 +1136,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+             log("gl: per frame %.0f draws (%.0f batched, %.0f culled) in %.0f GL draw calls, %.1f segments, %.0f KB vertices, %.0f uniform blocks, "
+                 "%.1f texture uploads, %.1f texture copies (%.1f invalidations), %.1f EFB peeks "
+                 "(%.1f live, %.1f waited), %.1f shader compiles, %.1f format conversions; geometry %.0f hits, %.0f misses, %.0f KB compared; "
+-                "%.1f RAM write faults\n",
++                "%.1f RAM write faults; %llu rejected draws, %llu texture lookups off their copy\n",
+                 (d.draws - o.draws) / f, (d.batched_draws - o.batched_draws) / f, (d.culled_draws - o.culled_draws) / f,
+                 (d.submissions - o.submissions) / f, (d.segments - o.segments) / f, (d.vertex_bytes - o.vertex_bytes) / 1024.0 / f, (d.uniform_blocks - o.uniform_blocks) / f,
+                 (d.texture_uploads - o.texture_uploads) / f, (r.texture_copies - stats.gles.texture_copies) / f,
+@@ -924,7 +1146,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+                 (r.format_conversions - stats.gles.format_conversions) / f, (r.direct.geometry_hits - stats.gles.direct.geometry_hits) / f,
+                 (r.direct.geometry_misses - stats.gles.direct.geometry_misses) / f,
+                 (r.direct.geometry_validated_bytes - stats.gles.direct.geometry_validated_bytes) / 1024.0 / f,
+-                (ram_tracking_faults() - stats.faults) / f);
++                (ram_tracking_faults() - stats.faults) / f,
++                static_cast<unsigned long long>(rejected_draws.exchange(0, std::memory_order_relaxed)),
++                static_cast<unsigned long long>(r.direct.resident_fallbacks - stats.gles.direct.resident_fallbacks));
+             if (const auto misses = r.region_misses - stats.gles.region_misses)
+                 log("snapshots: %.2f reads per frame outside the read-back region\n", misses / f);
+             if (const auto unready = r.direct.unready_draws - stats.gles.direct.unready_draws)
+@@ -954,6 +1178,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      std::string error;
      // Input scripts and route plans count from the boot, after translation and shader preparation.
      pads.start = now_ns();
@@ -971,10 +1021,10 @@ index af797f8..df2dd61 100644
      }
      void write(const std::uint8_t* b, std::size_t n) override {
 diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
-index 224968a..7c2dd39 100644
+index 224968a..5161c51 100644
 --- a/runtime/src/gx.cpp
 +++ b/runtime/src/gx.cpp
-@@ -11,6 +11,7 @@
+@@ -11,10 +11,12 @@
  #include "gcrt/gx.hpp"
  #include "gcrt/io.hpp"
  #include "gcrt/runtime.hpp"
@@ -982,7 +1032,12 @@ index 224968a..7c2dd39 100644
  
  #include <algorithm>
  #include <atomic>
-@@ -75,18 +76,27 @@ struct Worker {
+ #include <condition_variable>
++#include <chrono>
+ #include <cstdlib>
+ #include <cstring>
+ #include <deque>
+@@ -75,51 +77,85 @@ struct Worker {
      std::deque<Item> items;
      std::size_t queued = 0;
      bool busy = false;
@@ -1011,8 +1066,20 @@ index 224968a..7c2dd39 100644
                      item = std::move(items.front());
                      items.pop_front();
                      busy = true;
-@@ -95,31 +105,45 @@ struct Worker {
+                 }
++                // GCRT_GX_SLOW=N (measurement): this thread takes N times as long over each item,
++                // as on a host with a slower core, while the game's thread keeps its speed.
++                // GCRT_GX_SLOW_FROM=S starts that S seconds into the run (after the menus).
++                static const int slow = std::getenv("GCRT_GX_SLOW") ? std::atoi(std::getenv("GCRT_GX_SLOW")) : 0;
++                static const double slow_from = std::getenv("GCRT_GX_SLOW_FROM") ? std::atof(std::getenv("GCRT_GX_SLOW_FROM")) : 0.0;
++                static const auto first = std::chrono::steady_clock::now();
++                const auto began = std::chrono::steady_clock::now();
+                 if (item.task) item.task();
                  else backend->feed(item.bytes.data(), item.bytes.size());
++                if (slow > 1 && std::chrono::duration<double>(began - first).count() >= slow_from) {
++                    const auto until = began + (std::chrono::steady_clock::now() - began) * slow;
++                    while (std::chrono::steady_clock::now() < until) {}
++                }
                  if (item.fifo_end && item.epoch == gp_epoch.load(std::memory_order_relaxed))
                      gp_read.store(item.fifo_end, std::memory_order_release);
 +                bool wake;
@@ -1060,17 +1127,20 @@ index 224968a..7c2dd39 100644
  struct CommandProcessor final : Device {
      std::uint16_t regs[0x40] = {};
      const char* name() const override { return "CP"; }
-@@ -150,20 +174,106 @@ struct CommandProcessor final : Device {
+@@ -150,20 +186,109 @@ struct CommandProcessor final : Device {
              latched = high ? lo : 0;
              return high ? value >> 16 : value & 0xFFFF;
          }
 +        // The performance counters (XF/RAS busy and wait, vertex cache, clocks per vertex) are
-+        // not modelled and, as on the console, readable at any moment. A game that samples
-+        // them at the end of every frame (GXReadXfRasMetric, GXReadVCacheMetric) must not wait
-+        // here for the GX thread to finish that frame. GCRT_CP_SYNC_COUNTERS=1 keeps the wait,
++        // not modelled and, on the console, readable at any moment. A game that samples them at
++        // the end of every frame (GXReadXfRasMetric, GXReadVCacheMetric) waits here for the GX
++        // thread to finish what it was fed, and that wait is what keeps the game from changing
++        // memory the GX thread still reads: without it GAZE69 showed black walls on the Switch
++        // and one rejected draw. GCRT_CP_SYNC_COUNTERS=0 returns the registers without waiting,
 +        // for A/B checks.
 +        if (o >= 0x40 && o < 0x80) {
-+            static const bool wait = std::getenv("GCRT_CP_SYNC_COUNTERS") != nullptr;
++            static const char* const option = std::getenv("GCRT_CP_SYNC_COUNTERS");
++            static const bool wait = !(option && option[0] == '0');
 +            if (!wait) return regs[o / 2];
 +        }
          gx_drain();
@@ -1169,7 +1239,7 @@ index 224968a..7c2dd39 100644
  };
  
  struct PixelEngine final : Device {
-@@ -231,6 +341,11 @@ struct PixelEngine final : Device {
+@@ -231,6 +356,11 @@ struct PixelEngine final : Device {
  CommandProcessor cp;
  PixelEngine pe;
  
@@ -1181,7 +1251,7 @@ index 224968a..7c2dd39 100644
  // Development (GCRT_GX_TRACE): recent gather bursts and CPU FIFO changes, printed when the
  // backend rejects the stream.
  struct TraceEntry {
-@@ -276,16 +391,10 @@ struct Pipe final : GatherPipe {
+@@ -276,16 +406,10 @@ struct Pipe final : GatherPipe {
                  wptr = base;
                  wrap ^= 0x04000000u;
              }
@@ -1702,6 +1772,21 @@ index b310b9d..bedff96 100644
  class State {
  public:
      explicit State(EfbLayout efb = {});
+diff --git a/third_party/starlet/include/starlet/gx/vertex_stream.hpp b/third_party/starlet/include/starlet/gx/vertex_stream.hpp
+index 81f4574..ae14aba 100644
+--- a/third_party/starlet/include/starlet/gx/vertex_stream.hpp
++++ b/third_party/starlet/include/starlet/gx/vertex_stream.hpp
+@@ -97,8 +97,8 @@ struct StreamArraySpans {
+ // Synchronous inside CommandSink::draw, with the same source contract as
+ // capture_vertices and bit-identical attribute values. Appends draw.vertex_count
+ // records (disabled vertices keep zeroed slots) and triangle-list indices offset
+-// by first_index. Fully disabled primitives are dropped; partially disabled ones,
+-// lines and points are rejected. On failure both outputs are restored.
++// by first_index. A disabled vertex is left out and each primitive is assembled from the
++// vertices that remain; lines and points are rejected. On failure both outputs are restored.
+ StreamResult append_stream_vertices(const State&, const Draw&, MemoryReader&, const StreamFormat&,
+                                     std::vector<std::uint8_t>& vertices, std::vector<std::uint32_t>& indices,
+                                     std::uint32_t first_index, StreamArraySpans* spans = nullptr, std::array<float, 6>* bounds = nullptr);
 diff --git a/third_party/starlet/include/starlet/host/pad.hpp b/third_party/starlet/include/starlet/host/pad.hpp
 index 79a34e7..8e9ddd2 100644
 --- a/third_party/starlet/include/starlet/host/pad.hpp
@@ -2918,7 +3003,7 @@ index 2585d17..ca858ac 100644
      s.entries.clear();
      s.counters.clear();
 diff --git a/third_party/starlet/src/gx/vertex.cpp b/third_party/starlet/src/gx/vertex.cpp
-index 60d368a..c91bb18 100644
+index 60d368a..f3934e9 100644
 --- a/third_party/starlet/src/gx/vertex.cpp
 +++ b/third_party/starlet/src/gx/vertex.cpp
 @@ -367,11 +367,9 @@ VertexResult capture_vertices(const State& state, const Draw& draw, MemoryReader
@@ -2936,8 +3021,62 @@ index 60d368a..c91bb18 100644
      Topology topology;
      std::size_t index_count = 0;
      if (draw.primitive != 0x80 && draw.primitive != 0x90 && draw.primitive != 0x98 &&
+@@ -444,25 +442,23 @@ VertexResult capture_vertices(const State& state, const Draw& draw, MemoryReader
+             }
+         }
+     }
+-    bool partial_disable = false;
++    // A vertex whose position index is the sentinel is left out of the stream: the primitive is
++    // assembled from the vertices that remain, in order, and an incomplete tail draws nothing.
++    std::vector<std::uint16_t> kept;
++    kept.reserve(draw.vertex_count);
++    for (std::size_t i = 0; i < draw.vertex_count; ++i)
++        if (!geometry->vertices[i].disabled) kept.push_back(static_cast<std::uint16_t>(i));
+     auto emit = [&](std::initializer_list<std::size_t> vertices) {
+-        const auto disabled = std::count_if(vertices.begin(), vertices.end(), [&](std::size_t i) {
+-            return geometry->vertices[i].disabled;
+-        });
+-        if (disabled == 0) {
+-            for (auto i : vertices) geometry->indices.push_back(static_cast<std::uint16_t>(i));
+-        } else if (static_cast<std::size_t>(disabled) != vertices.size()) {
+-            partial_disable = true;
+-        }
++        for (auto i : vertices) geometry->indices.push_back(kept[i]);
+     };
+-    const std::size_t n = draw.vertex_count;
++    const std::size_t n = kept.size();
+     switch (draw.primitive) {
+     case 0x80:
+         for (std::size_t i = 0; i + 4 <= n; i += 4) { emit({i, i + 1, i + 2}); emit({i, i + 2, i + 3}); }
+         if (n % 4 == 3) emit({n - 3, n - 2, n - 1});
+         break;
+     case 0x90:
+-        for (std::size_t i = 0; i < n; i += 3) emit({i, i + 1, i + 2});
++        for (std::size_t i = 0; i + 3 <= n; i += 3) emit({i, i + 1, i + 2});
+         break;
+     case 0x98:
+         for (std::size_t i = 2; i < n; ++i) {
+@@ -474,7 +470,7 @@ VertexResult capture_vertices(const State& state, const Draw& draw, MemoryReader
+         for (std::size_t i = 2; i < n; ++i) emit({0, i - 1, i});
+         break;
+     case 0xa8:
+-        for (std::size_t i = 0; i < n; i += 2) emit({i, i + 1});
++        for (std::size_t i = 0; i + 2 <= n; i += 2) emit({i, i + 1});
+         break;
+     case 0xb0:
+         for (std::size_t i = 1; i < n; ++i) emit({i - 1, i});
+@@ -483,9 +479,6 @@ VertexResult capture_vertices(const State& state, const Draw& draw, MemoryReader
+         for (std::size_t i = 0; i < n; ++i) emit({i});
+         break;
+     }
+-    if (partial_disable) {
+-        return failure(VertexError::partially_disabled_primitive, "GX partially disabled primitive has undefined behavior");
+-    }
+     snapshot->storage_bytes_=sizeof(VertexSnapshot)+sizeof(VertexSnapshot::Geometry)+
+         geometry->vertices.capacity()*sizeof(ExpandedVertex)+geometry->indices.capacity()*sizeof(std::uint16_t);
+     if(snapshot->storage_bytes_>limits.max_storage_bytes)
 diff --git a/third_party/starlet/src/gx/vertex_stream.cpp b/third_party/starlet/src/gx/vertex_stream.cpp
-index 88efc21..0f7d2cd 100644
+index 88efc21..fd777b4 100644
 --- a/third_party/starlet/src/gx/vertex_stream.cpp
 +++ b/third_party/starlet/src/gx/vertex_stream.cpp
 @@ -410,9 +410,7 @@ StreamResult convert_records(const State& state, const Draw& draw, MemoryReader&
@@ -2951,6 +3090,66 @@ index 88efc21..0f7d2cd 100644
  
      Input inputs[12];
      unsigned input_count = 0;
+@@ -566,9 +564,6 @@ StreamResult append_stream_vertices(const State& state, const Draw& draw, Memory
+     std::vector<std::uint8_t> disabled;
+     result = convert_records(state, flat, memory, format, vertices, spans, disabled, 0xfff, false, nullptr, nullptr, bounds, draw.total_vertices());
+     if (!result) return result;
+-    auto restore = [&](VertexError error, const char* message) {
+-        vertices.resize(vertex_start); indices.resize(index_start); return fail(error, message);
+-    };
+     const auto triangles = [&](auto&& emit) {
+         std::size_t base = 0;
+         for (std::size_t r = 0; r < run_count; ++r) {
+@@ -585,7 +580,6 @@ StreamResult append_stream_vertices(const State& state, const Draw& draw, Memory
+             base += n;
+         }
+     };
+-    bool partial = false;
+     if (disabled.empty()) {
+         indices.resize(index_start + index_count);
+         auto* out = indices.data() + index_start;
+@@ -596,16 +590,33 @@ StreamResult append_stream_vertices(const State& state, const Draw& draw, Memory
+             out += 3;
+         });
+     } else {
++        // A vertex whose position index is the sentinel is left out of the stream: each run is
++        // assembled from the vertices that remain, in order, and an incomplete tail draws nothing.
++        // The records keep their slots, so only the indices change.
+         indices.reserve(index_start + index_count);
+-        triangles([&](std::size_t a, std::size_t b, std::size_t c) {
+-            const unsigned off = unsigned(disabled[a]) + disabled[b] + disabled[c];
+-            if (off) { partial |= off != 3; return; }
+-            indices.push_back(first_index + static_cast<std::uint32_t>(a));
+-            indices.push_back(first_index + static_cast<std::uint32_t>(b));
+-            indices.push_back(first_index + static_cast<std::uint32_t>(c));
+-        });
++        std::vector<std::uint32_t> kept;
++        std::size_t base = 0;
++        for (std::size_t r = 0; r < run_count; ++r) {
++            const std::size_t count = runs[r].vertex_count;
++            kept.clear();
++            for (std::size_t i = 0; i < count; ++i)
++                if (!disabled[base + i]) kept.push_back(first_index + static_cast<std::uint32_t>(base + i));
++            const std::size_t n = kept.size();
++            const auto emit = [&](std::size_t a, std::size_t b, std::size_t c) {
++                indices.push_back(kept[a]); indices.push_back(kept[b]); indices.push_back(kept[c]);
++            };
++            switch (runs[r].primitive) {
++            case 0x80:
++                for (std::size_t i = 0; i + 4 <= n; i += 4) { emit(i, i + 1, i + 2); emit(i, i + 2, i + 3); }
++                if (n % 4 == 3) emit(n - 3, n - 2, n - 1);
++                break;
++            case 0x90: for (std::size_t i = 0; i + 3 <= n; i += 3) emit(i, i + 1, i + 2); break;
++            case 0x98: for (std::size_t i = 2; i < n; ++i) { if (i % 2 == 0) emit(i - 2, i - 1, i); else emit(i - 2, i, i - 1); } break;
++            case 0xa0: for (std::size_t i = 2; i < n; ++i) emit(0, i - 1, i); break;
++            }
++            base += count;
++        }
+     }
+-    if (partial) return restore(VertexError::partially_disabled_primitive, "GX partially disabled primitive has undefined behavior");
+     result.vertices = flat.vertex_count;
+     result.indices = static_cast<std::uint32_t>(indices.size() - index_start);
+     return result;
 diff --git a/third_party/starlet/src/host/audio_output.cpp b/third_party/starlet/src/host/audio_output.cpp
 index 1ea0f39..b60195d 100644
 --- a/third_party/starlet/src/host/audio_output.cpp
@@ -3112,11 +3311,50 @@ index c1dd489..09305bb 100644
          f.bp(0x10,0x270|extra); check(!f.capture(),"unimplemented indirect effects fail explicitly");
      }
      // Wrapping keeps the regular coordinate modulo 256..16 texels, or drops it (GX_ITW_0).
+diff --git a/third_party/starlet/tests/gx/vertex_stream_tests.cpp b/third_party/starlet/tests/gx/vertex_stream_tests.cpp
+index 011ccc7..84861bf 100644
+--- a/third_party/starlet/tests/gx/vertex_stream_tests.cpp
++++ b/third_party/starlet/tests/gx/vertex_stream_tests.cpp
+@@ -336,6 +336,19 @@ void partial_disable() {
+     std::vector<std::uint8_t> fifo{0, 255, 1};
+     draw.vertices = {fifo.data(), fifo.size()};
+     compare(f, draw, 0, "partial disable");
++    // A disabled vertex is left out and the rest are assembled in order.
++    std::vector<std::uint8_t> shifted{0, 255, 1, 2, 0, 1};
++    draw.vertex_count = 6; draw.vertices = {shifted.data(), shifted.size()};
++    compare(f, draw, 4, "disabled vertex inside a triangle list");
++    std::vector<std::uint8_t> vertices; std::vector<std::uint32_t> indices;
++    const auto list = append_stream_vertices(f.decoder.state(), draw, f.memory, stream_format(draw.layout), vertices, indices, 4);
++    require(bool(list) && indices == std::vector<std::uint32_t>{4, 6, 7}, "triangle list skips the disabled vertex");
++    std::vector<std::uint8_t> strip{0, 1, 255, 2, 0};
++    draw.primitive = 0x98; draw.vertex_count = 5; draw.vertices = {strip.data(), strip.size()};
++    compare(f, draw, 0, "disabled vertex inside a strip");
++    vertices.clear(); indices.clear();
++    const auto continued = append_stream_vertices(f.decoder.state(), draw, f.memory, stream_format(draw.layout), vertices, indices, 0);
++    require(bool(continued) && indices == std::vector<std::uint32_t>{0, 1, 3, 1, 4, 3}, "strip continues across the disabled vertex");
+ }
+ 
+ void changed_columns() {
 diff --git a/third_party/starlet/tests/gx/vertex_tests.cpp b/third_party/starlet/tests/gx/vertex_tests.cpp
-index 7657af5..8a715cb 100644
+index 7657af5..fc63839 100644
 --- a/third_party/starlet/tests/gx/vertex_tests.cpp
 +++ b/third_party/starlet/tests/gx/vertex_tests.cpp
-@@ -464,7 +464,8 @@ void limits_and_failures() {
+@@ -286,8 +286,12 @@ void primitive_indices() {
+     Fixture skip; skip.configure(0x400,0,0); skip.array(0,0xa000,2,{1,2,3,4,5,6});
+     auto result=skip.capture({255,255,255,0,1,2},0x90,6); ok(result);
+     require(result.snapshot->indices()==std::vector<std::uint16_t>{3,4,5} && skip.memory.reads.size()==3, "disabled primitive does not access indexed memory");
+-    auto partial=skip.capture({255,0,1},0x90,3);
+-    require(partial.error==VertexError::partially_disabled_primitive && !partial.snapshot,"partial disable is explicitly unsupported");
++    auto partial=skip.capture({255,0,1},0x90,3); ok(partial);
++    require(partial.snapshot->indices().empty(),"a triangle left with two vertices draws nothing");
++    auto shifted=skip.capture({0,255,1,2,0,1},0x90,6); ok(shifted);
++    require(shifted.snapshot->indices()==std::vector<std::uint16_t>{0,2,3},"a disabled vertex is left out and the rest are assembled in order");
++    auto strip=skip.capture({0,1,255,2,0},0x98,5); ok(strip);
++    require(strip.snapshot->indices()==std::vector<std::uint16_t>{0,1,3,1,4,3},"a strip continues across a disabled vertex");
+     Fixture skip16; skip16.configure(0x600,0,0);
+     auto disabled=skip16.capture({255,255,255,255,255,255,255,255},0x80,4); ok(disabled);
+     require(disabled.snapshot->indices().empty() && skip16.memory.reads.empty(),"16-bit skip disables whole quad without lookup");
+@@ -464,7 +468,8 @@ void limits_and_failures() {
      try { f.capture({0}); } catch (const std::runtime_error&) { threw=true; }
      require(threw,"memory exceptions propagate without a published snapshot");
      Fixture mismatch; mismatch.configure(0x2200,0,5u<<14);
