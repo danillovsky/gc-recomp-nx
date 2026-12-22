@@ -174,7 +174,7 @@ index 6286647..0289bb9 100644
          Request request;
          request.dol_bytes = std::move(dol);
 diff --git a/frontend/include/gcrt/frontend.hpp b/frontend/include/gcrt/frontend.hpp
-index 3876b51..bee4dd4 100644
+index 3876b51..7137790 100644
 --- a/frontend/include/gcrt/frontend.hpp
 +++ b/frontend/include/gcrt/frontend.hpp
 @@ -16,6 +16,12 @@ struct GameInfo {
@@ -190,7 +190,7 @@ index 3876b51..bee4dd4 100644
      // Game thread, at every retrace after input is polled; guest RAM is consistent here.
      void (*retrace)(std::uint64_t field) = nullptr;
      // Once the overlay is up, on the GL thread with the overlay's lock held: sbc-port-overlay
-@@ -30,6 +36,25 @@ struct GameInfo {
+@@ -30,6 +36,31 @@ struct GameInfo {
      // GlesLimits::queued_tasks; 0 keeps Starlet's default. Deeper queues ride out slow frames at
      // the cost of input lag.
      unsigned queued_tasks = 0;
@@ -202,6 +202,12 @@ index 3876b51..bee4dd4 100644
 +    // that span it are widened to match (starlet::gx::set_projection_widening); 2D layers are
 +    // stretched. Not the console's image. GCRT_WIDESCREEN=0/1 overrides it.
 +    bool widescreen = false;
++    // With widescreen: main thread, before the game starts, with the factor a 4:3 view's
++    // horizontal scale is multiplied by (3/4 at 16:9). A port that makes the game draw the wider
++    // view itself (its camera, so what the game leaves out as off screen matches the picture)
++    // returns true and does it from GameInfo::retrace; the renderer then widens nothing, and only
++    // gives the game's small views their 4:3 shape back. Null or false: the renderer widens.
++    bool (*widen_view)(float factor) = nullptr;
 +    // Shaders built beside the game, for a GPU driver without program binaries (Mesa on the
 +    // Switch): two builder threads compile the cache's programs.list and every new program while
 +    // the draws that need one are skipped, instead of the GL thread stalling on the compile.
@@ -217,7 +223,7 @@ index 3876b51..bee4dd4 100644
  
  // Command line:
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index 1401fbe..d89a139 100644
+index 1401fbe..b43165b 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -7,6 +7,9 @@
@@ -304,7 +310,7 @@ index 1401fbe..d89a139 100644
      glBindFramebuffer(GL_FRAMEBUFFER, 0);
      static bool failed = false;
      {
-@@ -253,6 +282,43 @@ public:
+@@ -253,6 +282,56 @@ public:
      std::string efb_dump;
      unsigned copies = 0;
      void draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
@@ -345,10 +351,23 @@ index 1401fbe..d89a139 100644
 +                for (std::uint16_t a = 0x1040; a < 0x1042; ++a) log("tex dump: texgen %04x %08x post %08x\n", a, state.xf(a), state.xf(a + 0x10));
 +            }
 +        }
++        // GCRT_LOG_PROJECTION=1 (measurement): the shape of the full-screen perspective projection
++        // the game loads, each time it changes.
++        static const bool log_projection = std::getenv("GCRT_LOG_PROJECTION") != nullptr;
++        if (log_projection && state.xf(0x1026) == 0) {
++            float v[3];
++            const std::uint32_t words[3] = {state.xf(0x1020), state.xf(0x1022), state.xf(0x101a)};
++            std::memcpy(v, words, sizeof v);
++            static float last = 0;
++            if (std::fabs(v[2]) * 2 >= 576 && v[0] != 0 && std::fabs(v[1] / v[0] - last) > 0.004f) {
++                last = v[1] / v[0];
++                log("projection: x %g y %g, aspect %g\n", v[0], v[1], last);
++            }
++        }
          try {
              r_.draw_direct(state, d, memory, sg::TextureCmprModel::gx_candidate_v1);
          } catch (const std::exception& e) {
-@@ -260,11 +326,18 @@ public:
+@@ -260,11 +339,18 @@ public:
              // is logged with its state. A failed GL context ends the run.
              static const bool strict = std::getenv("GCRT_GX_STRICT") != nullptr;
              const bool fatal_error = r_.failed();
@@ -367,8 +386,20 @@ index 1401fbe..d89a139 100644
              for (unsigned l = 0; l < 8; ++l)
                  log("  light %u: color %08x pos %08x %08x %08x\n", l, state.xf(static_cast<std::uint16_t>(0x603 + l * 16)),
                      state.xf(static_cast<std::uint16_t>(0x60a + l * 16)), state.xf(static_cast<std::uint16_t>(0x60b + l * 16)),
-@@ -375,7 +448,13 @@ struct Display {
-                                   windowed ? 480 : 0, flags);
+@@ -371,11 +457,23 @@ struct Display {
+         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+         Uint32 flags = SDL_WINDOW_OPENGL | (windowed ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+-        window = SDL_CreateWindow(title, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, windowed ? 640 : 0,
+-                                  windowed ? 480 : 0, flags);
++        // GCRT_WINDOW_SIZE=WxH: the size of the --windowed window, to see another screen's shape.
++        int wide = 640, tall = 480;
++        if (const char* size = std::getenv("GCRT_WINDOW_SIZE")) {
++            int w = 0, h = 0;
++            if (std::sscanf(size, "%dx%d", &w, &h) == 2 && w >= 160 && h >= 120 && w <= 3840 && h <= 2160) wide = w, tall = h;
++        }
++        window = SDL_CreateWindow(title, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, windowed ? wide : 0,
++                                  windowed ? tall : 0, flags);
          if (window) gl = SDL_GL_CreateContext(window);
          if (!gl) fatal("cannot create an OpenGL ES 3.1 context: %s", SDL_GetError());
 -        if (SDL_GL_SetSwapInterval(1) != 0) log("Display: no vsync (%s)\n", SDL_GetError());
@@ -382,7 +413,7 @@ index 1401fbe..d89a139 100644
      }
  };
  
-@@ -405,11 +484,17 @@ struct Pads {
+@@ -405,11 +503,17 @@ struct Pads {
      std::uint64_t start = now_ns();
  
      // GameCube places on the handheld: A south, B west, X east, Y north; L the left shoulder or
@@ -401,7 +432,7 @@ index 1401fbe..d89a139 100644
          m.a = bit(Input::south);
          m.b = bit(Input::west);
          m.x = bit(Input::east);
-@@ -427,8 +512,63 @@ struct Pads {
+@@ -427,8 +531,63 @@ struct Pads {
          m.trigger_right = {true, false};
          m.main_stick = {starlet::host::StickResponse::Shape::axial, 3932, false, 32768.f, false, 100};
          m.c_stick = m.main_stick;
@@ -465,7 +496,7 @@ index 1401fbe..d89a139 100644
      std::unique_ptr<starlet::host::Controllers> controllers;
      // SDL's controller state changes only when events are pumped (once per field, in the
      // retrace handler), so the port 0 state is sampled there instead of on every SI poll.
-@@ -481,6 +621,17 @@ struct Pads {
+@@ -481,6 +640,17 @@ struct Pads {
          if (keys[SDL_SCANCODE_RIGHT]) p.stick_x = 228;
          if (keys[SDL_SCANCODE_UP]) p.stick_y = 228;
          if (keys[SDL_SCANCODE_DOWN]) p.stick_y = 28;
@@ -483,7 +514,7 @@ index 1401fbe..d89a139 100644
          p.buttons = b;
          return p;
      }
-@@ -511,7 +662,7 @@ std::uint32_t be32(const std::uint8_t* p) {
+@@ -511,7 +681,7 @@ std::uint32_t be32(const std::uint8_t* p) {
  // A bar across the middle of the screen, filled to the given fraction.
  void draw_progress(SDL_Window* window, double fraction) {
      int w = 0, h = 0;
@@ -492,7 +523,7 @@ index 1401fbe..d89a139 100644
      glBindFramebuffer(GL_FRAMEBUFFER, 0);
      glDisable(GL_SCISSOR_TEST);
      glClearColor(0.02f, 0.02f, 0.05f, 1.0f);
-@@ -561,6 +712,17 @@ void prepare_programs(sg::GlesRenderer& renderer, SDL_Window* window) {
+@@ -561,6 +731,17 @@ void prepare_programs(sg::GlesRenderer& renderer, SDL_Window* window) {
      renderer.build_programs_in_background();
  }
  
@@ -510,7 +541,7 @@ index 1401fbe..d89a139 100644
  // The game's code from the player's disc: cache/<ID>.gcbe while it was made from this
  // disc's executable by this translator, otherwise translated now with a progress bar.
  bool translated_program(SDL_Window* window, const GameInfo& game, const std::string& disc_path,
-@@ -581,9 +743,17 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -581,9 +762,17 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
      }
      std::uint8_t sha1[20];
      std::vector<std::uint8_t> module_key = gcr::module_key(module_files);
@@ -529,7 +560,7 @@ index 1401fbe..d89a139 100644
      log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
      if (!cached) {
          gcbe::Request request;
-@@ -622,10 +792,15 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -622,10 +811,15 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
              error = "cannot translate the game's code: " + failure;
              return false;
          }
@@ -545,7 +576,7 @@ index 1401fbe..d89a139 100644
      }
      char message[256];
      gcbe_program* loaded = gcbe_load(path.c_str(), message, sizeof message);
-@@ -644,6 +819,9 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -644,6 +838,9 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
  } // namespace
  
  int run_frontend(const GameInfo& game, int argc, char** argv) {
@@ -555,7 +586,7 @@ index 1401fbe..d89a139 100644
      if (argc < 4) {
          std::fprintf(stderr, "usage: %s DISC SAVES SHADER_CACHE [--seconds S] [--capture DIR] [--capture-every N] "
                               "[--windowed] [--input SCRIPT] [--nav PLAN [--nav-record FILE]] [--profile]\n", argv[0]);
-@@ -713,7 +891,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -713,7 +910,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      Display display(game.title, windowed);
      log("%s: GL renderer %s, %s\n", game.title, glGetString(GL_RENDERER), glGetString(GL_VERSION));
      int width = 0, height = 0;
@@ -564,7 +595,7 @@ index 1401fbe..d89a139 100644
      log("Display: %dx%d\n", width, height);
      // The game's code: compiled in, or translated from the disc before the renderer takes
      // the GL context to its submission thread.
-@@ -734,14 +912,53 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -734,14 +931,57 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
@@ -580,8 +611,12 @@ index 1401fbe..d89a139 100644
 +        limits.aspect_width = across / common;
 +        limits.aspect_height = down / common;
 +        // A 4:3 view spread over across:down covers 4/3 / (across/down) of its width per unit.
-+        sg::set_projection_widening(float(4.0 * down / (3.0 * across)));
-+        log("%s: %d:%d picture, perspective views widened\n", game.title, limits.aspect_width, limits.aspect_height);
++        const float factor = float(4.0 * down / (3.0 * across));
++        const bool by_game = factor != 1.0f && game.widen_view && game.widen_view(factor);
++        if (by_game) sg::set_projection_widening(1.0f, 1.0f / factor);
++        else sg::set_projection_widening(factor);
++        log("%s: %d:%d picture, perspective views widened by the %s\n", game.title, limits.aspect_width, limits.aspect_height,
++            by_game ? "game's camera" : "renderer");
 +    }
      if (game.queued_tasks) limits.queued_tasks = game.queued_tasks;
      limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
@@ -618,7 +653,7 @@ index 1401fbe..d89a139 100644
      // The port's list of the game's programs, prebuilt at first launch.
      if (const std::string shipped = shipped_program_list(); !shipped.empty()) limits.direct.program_lists.push_back(shipped);
      static sg::GlesRenderer renderer(limits);
-@@ -760,7 +977,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -760,7 +1000,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          }
          if (!path.empty()) {
              int w = 0, h = 0;
@@ -627,7 +662,7 @@ index 1401fbe..d89a139 100644
              std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * h * 4);
              glBindFramebuffer(GL_FRAMEBUFFER, 0);
              glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-@@ -773,7 +990,10 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -773,7 +1013,10 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          }
          SDL_GL_SwapWindow(display.window);
      });
@@ -639,7 +674,7 @@ index 1401fbe..d89a139 100644
      static StarletRenderer adapter(renderer, game.efb_height);
      if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
      StarletOptions gx;
-@@ -795,7 +1015,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -795,7 +1038,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  #endif
                                        if (!gl_known) {
                                            gl_pthread = pthread_self();
@@ -649,7 +684,7 @@ index 1401fbe..d89a139 100644
                                            gl_known = true;
                                        }
                                    },
-@@ -856,7 +1078,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -856,7 +1101,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              ++stats.captures;
          }
          int dw = 0, dh = 0;
@@ -658,7 +693,7 @@ index 1401fbe..d89a139 100644
          // Presentation follows the commands queued so far, on the renderer's thread.
          gx_post([vi_xfb = xfb, dw, dh] {
              std::uint64_t t = thread_cpu_ns();
-@@ -914,7 +1136,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -914,7 +1159,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              log("gl: per frame %.0f draws (%.0f batched, %.0f culled) in %.0f GL draw calls, %.1f segments, %.0f KB vertices, %.0f uniform blocks, "
                  "%.1f texture uploads, %.1f texture copies (%.1f invalidations), %.1f EFB peeks "
                  "(%.1f live, %.1f waited), %.1f shader compiles, %.1f format conversions; geometry %.0f hits, %.0f misses, %.0f KB compared; "
@@ -667,7 +702,7 @@ index 1401fbe..d89a139 100644
                  (d.draws - o.draws) / f, (d.batched_draws - o.batched_draws) / f, (d.culled_draws - o.culled_draws) / f,
                  (d.submissions - o.submissions) / f, (d.segments - o.segments) / f, (d.vertex_bytes - o.vertex_bytes) / 1024.0 / f, (d.uniform_blocks - o.uniform_blocks) / f,
                  (d.texture_uploads - o.texture_uploads) / f, (r.texture_copies - stats.gles.texture_copies) / f,
-@@ -924,7 +1146,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -924,7 +1169,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  (r.format_conversions - stats.gles.format_conversions) / f, (r.direct.geometry_hits - stats.gles.direct.geometry_hits) / f,
                  (r.direct.geometry_misses - stats.gles.direct.geometry_misses) / f,
                  (r.direct.geometry_validated_bytes - stats.gles.direct.geometry_validated_bytes) / 1024.0 / f,
@@ -678,7 +713,7 @@ index 1401fbe..d89a139 100644
              if (const auto misses = r.region_misses - stats.gles.region_misses)
                  log("snapshots: %.2f reads per frame outside the read-back region\n", misses / f);
              if (const auto unready = r.direct.unready_draws - stats.gles.direct.unready_draws)
-@@ -954,6 +1178,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -954,6 +1201,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      std::string error;
      // Input scripts and route plans count from the boot, after translation and shader preparation.
      pads.start = now_ns();
@@ -1756,18 +1791,21 @@ index 8c224cf..f614505 100644
      for (const auto& s : snapshot.stages) if (indirect_coordinate(s)) return true;
      return false;
 diff --git a/third_party/starlet/include/starlet/gx/state.hpp b/third_party/starlet/include/starlet/gx/state.hpp
-index b310b9d..bedff96 100644
+index b310b9d..e784158 100644
 --- a/third_party/starlet/include/starlet/gx/state.hpp
 +++ b/third_party/starlet/include/starlet/gx/state.hpp
-@@ -70,6 +70,12 @@ struct EfbLayout {
+@@ -70,6 +70,15 @@ struct EfbLayout {
      bool operator!=(const EfbLayout& other) const { return !(*this == other); }
  };
  
 +// Widescreen: perspective projections whose viewport spans the whole EFB width are narrowed by
 +// factor horizontally (3/4 for a 4:3 frame shown at 16:9), so the scene covers a wider view and
 +// keeps its proportions once the frame is stretched. Smaller viewports (render-to-texture
-+// passes) and orthographic projections (2D layers) are left alone. 1 is the console's image.
-+void set_projection_widening(float factor);
++// passes, 3D views inside the HUD) are narrowed by sub_view, and orthographic projections (2D
++// layers) are left alone. 1 is the console's image. A game that already draws a wider view
++// itself takes factor 1 and sub_view 1/its own factor, which gives its small views back the
++// frame's 4:3 shape.
++void set_projection_widening(float factor, float sub_view = 1.0f);
 +
  class State {
  public:
@@ -2882,7 +2920,7 @@ index c61dc75..0ddd378 100644
  }
  
 diff --git a/third_party/starlet/src/gx/state.cpp b/third_party/starlet/src/gx/state.cpp
-index 0081ecb..a743abc 100644
+index 0081ecb..af0d2c0 100644
 --- a/third_party/starlet/src/gx/state.cpp
 +++ b/third_party/starlet/src/gx/state.cpp
 @@ -69,13 +69,14 @@ std::uint32_t bits(std::uint32_t word, unsigned shift, unsigned count) {
@@ -2904,14 +2942,14 @@ index 0081ecb..a743abc 100644
          return false;
      }
      if (attribute.mode == AttributeMode::index8 || attribute.mode == AttributeMode::index16) {
-@@ -230,11 +231,31 @@ std::uint32_t State::tev_register(bool konst, std::uint8_t half) const {
+@@ -230,11 +231,32 @@ std::uint32_t State::tev_register(bool konst, std::uint8_t half) const {
      return tev_registers_[konst ? 1 : 0][half];
  }
  
 +namespace {
-+float projection_widening = 1.0f;
++float projection_widening = 1.0f, sub_view_widening = 1.0f;
 +} // namespace
-+void set_projection_widening(float factor) { projection_widening = factor; }
++void set_projection_widening(float factor, float sub_view) { projection_widening = factor; sub_view_widening = sub_view; }
 +
  std::uint32_t State::xf(std::uint16_t address) const {
      if (address >= xf_.size()) {
@@ -2921,13 +2959,14 @@ index 0081ecb..a743abc 100644
 +    const std::uint32_t word = xf_[address];
 +    // 0x1020/0x1021: x scale and z-to-x term of a perspective projection (0x1026 = 0);
 +    // 0x101a: the viewport's half width.
-+    if ((address == 0x1020 || address == 0x1021) && projection_widening != 1.0f && xf_[0x1026] == 0) {
++    if ((address == 0x1020 || address == 0x1021) && (projection_widening != 1.0f || sub_view_widening != 1.0f) && xf_[0x1026] == 0) {
 +        float half_width, value;
 +        std::memcpy(&half_width, &xf_[0x101a], 4);
 +        if (half_width < 0) half_width = -half_width;
-+        if (half_width * 2.0f >= 0.9f * float(EfbLayout::width)) {
++        const float factor = half_width * 2.0f >= 0.9f * float(EfbLayout::width) ? projection_widening : sub_view_widening;
++        if (factor != 1.0f) {
 +            std::memcpy(&value, &word, 4);
-+            value *= projection_widening;
++            value *= factor;
 +            std::uint32_t widened;
 +            std::memcpy(&widened, &value, 4);
 +            return widened;
@@ -2937,7 +2976,7 @@ index 0081ecb..a743abc 100644
  }
  
  std::uint8_t State::matrix_index(std::uint8_t attribute) const {
-@@ -276,9 +297,10 @@ bool State::vertex_layout(std::uint8_t vat, VertexLayout& layout, std::string& e
+@@ -276,9 +298,10 @@ bool State::vertex_layout(std::uint8_t vat, VertexLayout& layout, std::string& e
      layout.normal = {mode(bits(low, 11, 2)), static_cast<std::uint8_t>(bits(a, 9, 1) ? 9 : 3),
                       static_cast<std::uint8_t>(bits(a, 10, 3)), 0,
                       static_cast<std::uint8_t>(bits(a, 9, 1) && bits(a, 31, 1) ? 3 : 1), 0};
@@ -2950,7 +2989,7 @@ index 0081ecb..a743abc 100644
          return false;
      }
      layout.stride += layout.position.fifo_bytes + layout.normal.fifo_bytes;
-@@ -286,7 +308,7 @@ bool State::vertex_layout(std::uint8_t vat, VertexLayout& layout, std::string& e
+@@ -286,7 +309,7 @@ bool State::vertex_layout(std::uint8_t vat, VertexLayout& layout, std::string& e
          auto& color = layout.colors[i];
          color = {mode(bits(low, 13 + i * 2, 2)), static_cast<std::uint8_t>(3 + bits(a, 13 + i * 4, 1)),
                   static_cast<std::uint8_t>(bits(a, 14 + i * 4, 3)), 0, 1, 0};
@@ -2959,7 +2998,7 @@ index 0081ecb..a743abc 100644
              return false;
          }
          layout.stride += color.fifo_bytes;
-@@ -298,7 +320,7 @@ bool State::vertex_layout(std::uint8_t vat, VertexLayout& layout, std::string& e
+@@ -298,7 +321,7 @@ bool State::vertex_layout(std::uint8_t vat, VertexLayout& layout, std::string& e
          const auto descriptor = descriptors[i];
          tex = {mode(bits(high, i * 2, 2)), static_cast<std::uint8_t>(1 + bits(descriptor, 0, 1)),
                 static_cast<std::uint8_t>(bits(descriptor, 1, 3)), static_cast<std::uint8_t>(bits(descriptor, 4, 5)), 1, 0};

@@ -7,11 +7,16 @@
 // in sdmc:/switch/azkaban-nx/: the disc image (the first .rvz, .iso or .gcm there), gaze69.cfg,
 // controls.ini (the controller layout), and the saves/, cache/ and log.txt the runner writes.
 #include "gcrt/frontend.hpp"
+#include "gcrt/runtime.hpp"
 #include "gcrt/sampler.hpp"
+#include "starlet/gx/state.hpp"
 #include "starlet/thread_role.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 #include <ctime>
 #include <sys/stat.h>
 
@@ -32,6 +37,66 @@
 #endif
 
 namespace {
+// ---- Widescreen by the game's own camera --------------------------------------------------
+// The game builds its projections, and from them decides what is off screen, in one function
+// (8004630c) from the camera's horizontal field of view and the display's aspect ratio. Widening
+// the projection in the renderer alone shows the bands at the sides that the game has already
+// left out: objects and rooms missing near the edges. So the port changes the three constants
+// that function works from, and the game draws and culls for the wider screen itself:
+//   - the aspect ratio the video device starts with (80362c84, kept in the device at +980);
+//   - pi in "fov * pi / 360" of both projections (80362ca8 and 803615e0), scaled so that the
+//     game's usual 87 degree view keeps its height and gains the width. Other fields of view
+//     come out within a few percent of that.
+// Each constant has that one reader. The code words checked first are those of GAZE69 revision 0;
+// on any other executable nothing is written and the renderer widens as before.
+namespace {
+float wide_factor = 1.0f;   // 3/4 at 16:9
+int wide_state = 0;         // 0 waiting for the game's code, 1 applied, -1 not this executable
+unsigned wide_waited = 0;
+
+bool wide_camera(float factor) {
+    wide_factor = factor;
+    return true;
+}
+
+// Game thread, every retrace.
+void wide_camera_retrace() {
+    constexpr std::uint32_t kAspect = 0x80362c84u, kPiDevice = 0x80362ca8u, kPiCamera = 0x803615e0u;
+    constexpr std::uint32_t kFourThirds = 0x3faaaaabu, kPi = 0x40490fdbu, kDevicePointer = 0x804605a4u;
+    if (wide_factor == 1.0f || wide_state < 0) return;
+    float aspect = (4.0f / 3.0f) / wide_factor;
+    std::uint32_t aspect_word;
+    std::memcpy(&aspect_word, &aspect, 4);
+    if (wide_state == 0) {
+        const bool code = gcrt::read32(0x8004857cu) == 0xc02303d4u && gcrt::read32(0x80045facu) == 0xc0092c84u &&
+                          gcrt::read32(0x80045fbcu) == 0xd01f03d4u && gcrt::read32(0x80046590u) == 0xc00b2ca8u &&
+                          gcrt::read32(0x8002f8f8u) == 0xc00b15e0u;
+        const bool data = gcrt::read32(kAspect) == kFourThirds && gcrt::read32(kPiDevice) == kPi && gcrt::read32(kPiCamera) == kPi;
+        if (!code || !data) {
+            // The executable is in memory by the first retrace; a little slack costs nothing.
+            if (++wide_waited < 120) return;
+            wide_state = -1;
+            starlet::gx::set_projection_widening(wide_factor);
+            gcrt::log("wide camera: not the expected executable, the renderer widens instead\n");
+            return;
+        }
+        const double half = 43.5 * 3.14159265358979323846 / 180.0;   // half of the game's 87 degrees
+        float pi = float(3.14159265358979323846 * std::atan(std::tan(half) / wide_factor) / half);
+        std::uint32_t pi_word;
+        std::memcpy(&pi_word, &pi, 4);
+        gcrt::write32(kAspect, aspect_word);
+        gcrt::write32(kPiDevice, pi_word);
+        gcrt::write32(kPiCamera, pi_word);
+        wide_state = 1;
+        gcrt::log("wide camera: aspect %.4f, field of view scaled by %.4f\n", aspect, pi / 3.14159265f);
+    }
+    // A device made before the constant changed still holds 4:3.
+    const std::uint32_t device = gcrt::read32(kDevicePointer);
+    if ((device & 3) == 0 && device >= 0x80000000u && device < 0x81800000u - 984 && gcrt::read32(device + 980) == kFourThirds)
+        gcrt::write32(device + 980, aspect_word);
+}
+} // namespace
+
 gcrt::GameInfo game_info(const char* config) {
     gcrt::GameInfo game{};
     game.title = "Azkaban NX (GAZE69)";
@@ -260,7 +325,10 @@ int main(int argc, char** argv) {
         appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
         nx_note_booted();
     };
-    game.retrace = [](std::uint64_t) { nx_note_retrace(); };
+    game.retrace = [](std::uint64_t) { nx_note_retrace(); wide_camera_retrace(); };
+    // "wide_camera = 0": the 16:9 picture comes from the renderer widening projections alone, as
+    // before (objects near the sides go missing, because the game still culls for 4:3).
+    if (setting(folder + "/settings.ini", "wide_camera", true)) game.widen_view = wide_camera;
     // Service threads on cores 1-2; "one_core = 1" in settings.ini keeps them all on core 0. (The
     // cache/cores-safe* files of earlier builds are ignored: the hangs that wrote them had other
     // causes.)
@@ -310,6 +378,8 @@ int main(int argc, char** argv) {
     game.controls = std::getenv("GAZE69_CONTROLS");
     // Full screen fills the Mac's display (GCRT_WIDESCREEN=0: the console's 4:3).
     game.widescreen = true;
+    game.widen_view = wide_camera;
+    game.retrace = [](std::uint64_t) { wide_camera_retrace(); };
     return gcrt::run_frontend(game, argc, argv);
 #endif
 }
