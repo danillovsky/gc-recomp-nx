@@ -1,0 +1,91 @@
+GC Recomp NX
+============
+
+Aplicativo de Mac (Apple Silicon) que recompila um jogo de GameCube para o
+Switch 1: recebe a imagem do disco, traduz o código do jogo para ARM64, monta
+a pasta do cartão, gera o NSP (o ícone do menu do Switch) e envia tudo ao
+console pelo cabo USB. Também abre o jogo no Mac, para teste.
+
+Como usar
+---------
+1. Abra "GC Recomp NX". Na primeira vez o macOS pode pedir confirmação:
+   clique com o botão direito no app e escolha "Abrir".
+2. Arraste para a janela a imagem do disco (.iso, .gcm ou .rvz) ou um .zip/.7z
+   com ela dentro. O app descompacta sozinho.
+3. "Recompilar" traduz o código. Leva poucos segundos.
+4. "Gerar pasta..." pede um lugar e grava ali a pasta do jogo e, ao lado, o
+   NSP. O NSP usa o prod.keys do seu Switch: o app procura em ~/.switch, ao
+   lado dele e numa pasta ProdKeys vizinha, e o que achar fica como padrão
+   deste Mac; "Trocar chaves..." aponta outro. As chaves são só lidas: não
+   são copiadas para dentro do app, então quem receber o app usa as do
+   próprio console. A capa que vai no ícone aparece ali, e "Trocar capa..."
+   aceita qualquer imagem.
+5. "Enviar ao Switch": no console, abra o DBI e escolha "Run MTP responder";
+   ligue o cabo USB e aperte o botão. A pasta vai para sdmc:/switch/ e, com
+   "Instalar também o NSP pelo DBI" marcado, o ícone é instalado. Saves e
+   configurações que já estão no cartão não são tocados.
+6. "Jogar em janela" abre o jogo no Mac. Aqui os gráficos são desenhados pelo
+   processador, então roda mais devagar do que no console.
+7. "Texturas ampliadas (upscale)": o app amplia por IA, no Mac, as texturas
+   que o jogo mostrou, e monta o pacote que o jogo usa no lugar das originais.
+     a) Grave as texturas: no Mac, marque "Gravar as texturas que o jogo
+        mostrar" e jogue; ou, no Switch, ponha "texture_dump = 1" no
+        settings.ini da pasta do jogo, jogue, e depois use "Buscar gravação
+        no Switch" (DBI em "Run MTP responder") ou "Trazer arquivo...".
+     b) "Ampliar e montar o pacote". Precisa do macOS 26 ou mais novo.
+     c) Gere a pasta de novo (passo 4) e envie: o pacote vai junto.
+   O jogo só troca texturas que foram gravadas, então o pacote cobre as
+   partes do jogo que foram jogadas com a gravação ligada. Dá para repetir:
+   cada rodada soma ao que já existe.
+
+Imagem
+------
+Todo jogo sai com a resolução interna maior (o jogo escolhe a escala sozinho,
+pelo tempo que os quadros levam) e com o filtro anisotrópico. Não é um passo:
+já vai no programa. O IMAGEM.txt da pasta do cartão explica como fixar a
+escala no settings.ini.
+
+Jogos
+-----
+Com port pronto (testados no Switch):
+  - Harry Potter and the Prisoner of Azkaban (GAZE69)
+  - Harry Potter and the Chamber of Secrets (GHSE69)
+
+Qualquer outro disco usa o runner genérico, que é experimental: o jogo pode
+abrir, abrir com defeito ou parar num ponto que o "Registro" da janela mostra.
+O que nos ports foi escrito à mão, ele descobre sozinho:
+  - as funções que a busca normal do tradutor deixa de fora;
+  - os registradores em que o jogo guarda valores globais (antes isso pedia
+    a "tradução exata", um terço maior e mais lenta);
+  - as rotinas escritas em assembly fora das regras dos compiladores, como
+    os decodificadores de vídeo (sem isso os vídeos do Cálice de Fogo saíam
+    embaralhados);
+  - funções que só aparecem com o jogo rodando: o jogo fecha, o programa
+    anota a função, traduz de novo e reabre sozinho;
+  - a altura do quadro do jogo: na primeira vez a janela reabre uma vez;
+  - a câmera 16:9 (abaixo).
+Ao abrir o disco, o "Registro" mostra o que a análise achou. A caixa
+"Tradução exata" continua ali como último recurso.
+  - Harry Potter and the Goblet of Fire (GH4E69): no Mac vai dos avisos até
+    dentro da primeira fase (o acampamento), com menus, legendas e pausa.
+    Ainda não foi aberto no Switch.
+
+Imagem em 16:9
+--------------
+Nos dois ports a câmera larga é a do próprio jogo. No runner genérico o
+programa procura essa câmera sozinho quando a cena 3D aparece; no Goblet of
+Fire ele acha. Num jogo em que não achar, a imagem continua 16:9, alargada
+pelo desenho, e objetos perto das bordas podem sumir.
+
+O que ainda não foi testado
+---------------------------
+  - Nada gerado por este app foi aberto no Switch: nem a pasta, nem o NSP,
+    nem o envio pelo USB. Os dois ports levam os mesmos programas que já
+    rodam no cartão; o runner genérico nunca rodou no console.
+  - A velocidade do Goblet of Fire no Switch.
+
+Onde ficam as coisas no Mac
+---------------------------
+~/Library/Application Support/GC Recomp NX/<ID do jogo>/   saves, capa, cache
+~/Library/Application Support/GC Recomp NX/Discos/         imagens tiradas de
+    .zip/.7z (mais de 1 GB cada; pode apagar quando não precisar mais)

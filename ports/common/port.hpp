@@ -8,6 +8,9 @@
 namespace port {
 
 struct Game {
+    // The generic runner (ports/generic) leaves id, folder and config null: it takes whatever
+    // disc it is given, lives on the Switch in the folder its NRO was started from, and uses a
+    // translation configuration only when that folder has a game.cfg.
     const char* id;       // the disc's game ID, for messages: "GHSE69"
     const char* name;     // the port's name, as the log and the Switch's menu show it
     const char* folder;   // on the Switch everything lives in sdmc:/switch/<folder>/

@@ -1,0 +1,80 @@
+--- a/third_party/starlet/include/starlet/gx/state.hpp
++++ b/third_party/starlet/include/starlet/gx/state.hpp
+@@ -78,6 +78,21 @@
+ // itself takes factor 1 and sub_view 1/its own factor, which gives its small views back the
+ // frame's 4:3 shape.
+ void set_projection_widening(float factor, float sub_view = 1.0f);
++// For a game whose camera may be switched to the wider view while it runs: a full-width
++// perspective projection that already has this shape (y scale over x scale, 16/9 on a 16:9
++// screen) is left as the game loaded it, whatever factor says, so the picture keeps its
++// proportions before, during and after the switch. 0 (the default) turns that off.
++void set_projection_wide_aspect(float aspect);
++// How much of the EFB's width a viewport spans to count as full width (0.9 unless set). A game
++// that draws its scene smaller and enlarges it afterwards (GH4E69: 512 of 640) needs less.
++void set_projection_full_width(float share);
++// The full-width perspective projection the renderer read last, as the game loaded it, and how
++// many such reads there have been: what the game's camera does now, for whoever switches it.
++struct ProjectionSeen {
++    float x_scale = 0.0f, y_scale = 0.0f;
++    std::uint64_t reads = 0;
++};
++ProjectionSeen projection_seen();
+ 
+ class State {
+ public:
+--- a/third_party/starlet/src/gx/state.cpp
++++ b/third_party/starlet/src/gx/state.cpp
+@@ -1,5 +1,7 @@
+ #include "starlet/gx/state.hpp"
+ 
++#include <cmath>
++#include <atomic>
+ #include <algorithm>
+ #include <cstring>
+ #include <stdexcept>
+@@ -233,8 +235,22 @@
+ 
+ namespace {
+ float projection_widening = 1.0f, sub_view_widening = 1.0f;
++std::atomic<float> wide_aspect{0.0f}, full_width_share{0.9f};
++// x scale in the high half, y scale in the low one, as the game's words.
++std::atomic<std::uint64_t> seen_scales{0}, seen_reads{0};
+ } // namespace
+ void set_projection_widening(float factor, float sub_view) { projection_widening = factor; sub_view_widening = sub_view; }
++void set_projection_wide_aspect(float aspect) { wide_aspect.store(aspect, std::memory_order_relaxed); }
++void set_projection_full_width(float share) { full_width_share.store(share, std::memory_order_relaxed); }
++ProjectionSeen projection_seen() {
++    const std::uint64_t scales = seen_scales.load(std::memory_order_relaxed);
++    const std::uint32_t x = static_cast<std::uint32_t>(scales >> 32), y = static_cast<std::uint32_t>(scales);
++    ProjectionSeen seen;
++    std::memcpy(&seen.x_scale, &x, 4);
++    std::memcpy(&seen.y_scale, &y, 4);
++    seen.reads = seen_reads.load(std::memory_order_relaxed);
++    return seen;
++}
+ 
+ std::uint32_t State::xf(std::uint16_t address) const {
+     if (address >= xf_.size()) {
+@@ -247,7 +263,21 @@
+         float half_width, value;
+         std::memcpy(&half_width, &xf_[0x101a], 4);
+         if (half_width < 0) half_width = -half_width;
+-        const float factor = half_width * 2.0f >= 0.9f * float(EfbLayout::width) ? projection_widening : sub_view_widening;
++        const bool full_width = half_width * 2.0f >= full_width_share.load(std::memory_order_relaxed) * float(EfbLayout::width);
++        float factor = full_width ? projection_widening : sub_view_widening;
++        if (full_width) {
++            if (address == 0x1020) {
++                seen_scales.store(std::uint64_t(xf_[0x1020]) << 32 | xf_[0x1022], std::memory_order_relaxed);
++                seen_reads.fetch_add(1, std::memory_order_relaxed);
++            }
++            if (const float wide = wide_aspect.load(std::memory_order_relaxed); wide > 0.0f) {
++                float x, y;
++                std::memcpy(&x, &xf_[0x1020], 4);
++                std::memcpy(&y, &xf_[0x1022], 4);
++                // Already the wide view (within 3%): the game's camera drew it.
++                if (x > 0.0f && std::fabs(y / x - wide) < 0.03f * wide) factor = 1.0f;
++            }
++        }
+         if (factor != 1.0f) {
+             std::memcpy(&value, &word, 4);
+             value *= factor;

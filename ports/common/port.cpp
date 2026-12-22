@@ -184,6 +184,36 @@ int setting_number(const std::string& path, const char* name, int fallback) {
 }
 bool setting(const std::string& path, const char* name, bool fallback) { return setting_number(path, name, fallback) != 0; }
 } // namespace
+#endif
+
+namespace {
+
+// The generic runner's frame height is learned from the game (GameInfo::learn_frame_height);
+// "efb_height = N" (settings.ini on the Switch, GCNX_EFB_HEIGHT on a Mac) states it instead.
+int frame_height(const char* text, int fallback) {
+    const int value = text ? std::atoi(text) : 0;
+    return value >= 240 && value <= 576 ? value : fallback;
+}
+#ifdef __SWITCH__
+int frame_height_setting(const std::string& path, int fallback) {
+    std::FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return fallback;
+    char line[256];
+    int value = fallback;
+    while (std::fgets(line, sizeof line, f)) {
+        const char* p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (std::strncmp(p, "efb_height", 10) != 0) continue;
+        p += 10;
+        while (*p == ' ' || *p == '\t' || *p == '=') ++p;
+        value = frame_height(p, value);
+    }
+    std::fclose(f);
+    return value;
+}
+#endif
+} // namespace
+#ifdef __SWITCH__
 
 // Leaving the program ends the process. libnx would otherwise return to the loader, which starts
 // the game again in the same process, where the first run's threads still hold heap pages.
@@ -226,7 +256,15 @@ int run(const Game& port_game, int argc, char** argv, const char* local_config) 
     if (port_game.render_scale_max) setenv("GCRT_RENDER_SCALE_MAX_DEFAULT", port_game.render_scale_max, 1);
 #ifdef __SWITCH__
     (void)local_config;
-    const std::string folder = std::string("sdmc:/switch/") + port_game.folder;
+    // A port has its folder; the generic runner serves the folder its NRO was started from.
+    std::string folder;
+    if (port_game.folder) {
+        folder = std::string("sdmc:/switch/") + port_game.folder;
+    } else {
+        const std::string self = argc > 0 && argv[0] ? argv[0] : "";
+        const auto slash = self.find_last_of('/');
+        folder = slash == std::string::npos ? "sdmc:/switch/gc-nx" : self.substr(0, slash);
+    }
     const std::string settings = folder + "/settings.ini";
     // The log keeps earlier runs (one header per start) until it passes 512 KiB.
     const std::string log_path = folder + "/log.txt";
@@ -234,7 +272,8 @@ int run(const Game& port_game, int argc, char** argv, const char* local_config) 
     const bool keep = stat(log_path.c_str(), &log_stat) == 0 && log_stat.st_size < 512 * 1024;
     open_log(log_path.c_str(), keep);
     std::fprintf(stderr, "startup: stderr reaches log.txt\n");
-    std::printf("=== %s (%s) start (time %lu) ===\n", port_game.name, port_game.id, static_cast<unsigned long>(time(nullptr)));
+    std::printf("=== %s (%s) start (time %lu) ===\n", port_game.name, port_game.id ? port_game.id : "any disc",
+                static_cast<unsigned long>(time(nullptr)));
     log_startup();
     return_heap_tail();
     appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);   // first launch translates the game's code
@@ -244,14 +283,29 @@ int run(const Game& port_game, int argc, char** argv, const char* local_config) 
         return 1;
     }
     static std::string config, controls;
-    config = folder + "/" + port_game.config;
+    if (port_game.config) {
+        config = folder + "/" + port_game.config;
+    } else {
+        // Optional for the generic runner: the functions a game needs listed by hand.
+        struct stat config_stat{};
+        config = folder + "/game.cfg";
+        if (stat(config.c_str(), &config_stat) != 0) config.clear();
+        std::printf("%s: %s\n", port_game.name, config.empty() ? "no game.cfg, functions are found in the executable" : "game.cfg found");
+    }
     controls = folder + "/controls.ini";
-    std::vector<std::string> args = {argc > 0 ? argv[0] : port_game.folder, disc, folder + "/saves", folder + "/cache"};
+    std::vector<std::string> args = {argc > 0 && argv[0] ? argv[0] : "runner", disc, folder + "/saves", folder + "/cache"};
     std::vector<char*> pointers;
     for (auto& a : args) pointers.push_back(a.data());
     pointers.push_back(nullptr);
-    game.config = config.c_str();
+    game.config = config.empty() ? nullptr : config.c_str();
     game.controls = controls.c_str();
+    // A height the player states stands; otherwise the game's own is learned (learn_frame_height).
+    if (!port_game.id) {
+        if (const int stated = frame_height_setting(settings, 0)) {
+            game.efb_height = stated;
+            game.learn_frame_height = false;
+        }
+    }
     // The boost that speeds the first launch's translation also holds the GPU at its lowest
     // clock, so the game itself runs at the normal clocks.
     game.booting = [] {
@@ -305,6 +359,13 @@ int run(const Game& port_game, int argc, char** argv, const char* local_config) 
     const char* config = std::getenv("GCNX_CONFIG");
     game.config = config ? config : local_config;
     game.controls = std::getenv("GCNX_CONTROLS");
+    // A height stated here stands; otherwise the game's own is learned (learn_frame_height).
+    if (!port_game.id) {
+        if (const int stated = frame_height(std::getenv("GCNX_EFB_HEIGHT"), 0)) {
+            game.efb_height = stated;
+            game.learn_frame_height = false;
+        }
+    }
     // Full screen fills the Mac's display (GCRT_WIDESCREEN=0: the console's 4:3).
     game.widescreen = true;
     game.widen_view = port_game.widen_view;

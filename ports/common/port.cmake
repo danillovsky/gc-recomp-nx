@@ -31,6 +31,14 @@ get_filename_component(gles_dir "${STARLET_GLES_LIBRARY}" DIRECTORY)
 get_filename_component(sdl2_dir "${SDL2_LIBRARY}" DIRECTORY)
 set_target_properties(${PORT_TARGET} PROPERTIES BUILD_RPATH "${gles_dir};${sdl2_dir}")
 
+# The first-launch translation as a command (translate.cpp), for the Mac: built on request,
+# "--target gcnx-translate".
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
+    add_executable(gcnx-translate EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/translate.cpp"
+        "${GEKKO_DIR}/recompiler/module_entries.cpp")
+    target_link_libraries(gcnx-translate PRIVATE gcbe_translator starlet_disc)
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Generic")
     # Nintendo Switch: a static PIE linked by LLD with libnx's linker script (TLS program header
     # added, see tools/build_switch_port.sh), then turned into an NRO by elf2nro.

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="132" viewBox="0 0 720 132" role="img" aria-label="Instalar o GC Recomp NX, o aplicativo de Mac">
+  <defs>
+    <linearGradient id="fundo" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f81f7"/>
+      <stop offset="1" stop-color="#1a5fd0"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="716" height="128" rx="22" fill="url(#fundo)" stroke="#0f3f93" stroke-width="2"/>
+  <g fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M70 34v44"/>
+    <path d="M50 60l20 20 20-20"/>
+    <path d="M44 98h52"/>
+  </g>
+  <text x="128" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="40" font-weight="700" fill="#ffffff">Instalar o GC Recomp NX</text>
+  <text x="130" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="21" fill="#dbe9ff">Aplicativo de Mac: do disco do jogo ao cartão do Switch</text>
+</svg>

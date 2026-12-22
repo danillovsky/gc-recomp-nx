@@ -1,0 +1,47 @@
+GC NX - runner generico (experimental)
+======================================
+
+Esta pasta foi montada pelo GC Recomp NX para um jogo que ainda nao tem port proprio. O
+runner generico traduz o codigo do disco como o encontra; o jogo pode abrir, abrir com
+defeitos ou parar. O que acontecer fica registrado em log.txt, nesta pasta.
+
+Requisitos: Switch 1 com Atmosphere e o Homebrew Menu.
+
+1. Copie a pasta "switch" para a raiz do cartao SD (junte com a que ja existe).
+2. A imagem do disco (.rvz, .iso ou .gcm) fica nesta pasta, ao lado de gc-nx.nro. Deixe so
+   uma imagem aqui: o runner abre a primeira que encontra.
+3. Abra o Homebrew Menu segurando R ao abrir um jogo (assim o programa recebe a memoria
+   completa do console; pelo Album ela nao basta) e escolha "GC NX".
+
+A pasta cache/ ja traz o codigo do jogo traduzido no Mac, entao a primeira abertura nao
+precisa traduzir. Se o console nao aceitar essa traducao, ele traduz de novo sozinho, com
+uma barra de progresso.
+
+Arquivos desta pasta
+  gc-nx.nro      o programa
+  controls.ini   os botoes (edite num editor de texto)
+  cache/         o codigo traduzido e o que o programa guarda entre aberturas
+  saves/         os cartoes de memoria do jogo (criada na primeira abertura)
+  log.txt        o registro de cada abertura
+  settings.ini   opcional; veja IMAGEM.txt e TEXTURAS.txt
+  game.cfg       opcional: funcoes que voce queira declarar a mao, uma por linha:
+                   function 0xENDERECO 0xTAMANHO fn_ENDERECO
+
+O programa descobre sozinho o que o jogo precisa, e anota em cache/:
+  - na primeira abertura, as funcoes que a busca normal deixa de fora e os
+    registradores em que o jogo guarda valores globais (o log.txt diz quantos);
+  - learned.cfg: se o jogo chamar uma funcao que a traducao nao tem, o programa
+    para com um aviso no log.txt e a anota. Abra o jogo de novo: ela e traduzida;
+  - frame.cfg: a altura do quadro do jogo, quando nao e 480 linhas. A primeira
+    abertura pode mostrar uma faixa errada na borda; da segunda em diante, nao.
+Apagar a pasta cache/ faz o programa descobrir tudo de novo.
+
+Imagem: 16:9, ocupando a tela toda. As cenas 3D ganham campo de visao nas laterais; menus,
+legendas e icones em 2D ficam esticados. Com a cena 3D na tela, o programa procura sozinho a
+camera do jogo, para que o proprio jogo desenhe a vista larga e nao deixe objetos de fora
+perto das bordas; o log.txt diz se achou ("wide camera: ..."). Enquanto procura (alguns
+segundos, uma vez por abertura), objetos podem piscar nas laterais. Se a busca atrapalhar,
+"wide_camera = 0" no settings.ini a desliga, e "widescreen = 0" devolve a imagem 4:3.
+
+A altura do quadro do jogo e descoberta sozinha (acima). "efb_height = N" no
+settings.ini fixa a altura a mao, se a descoberta errar.

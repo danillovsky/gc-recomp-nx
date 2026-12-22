@@ -58,6 +58,6 @@ icon_args=()
 [ -f "$icon" ] && icon_args=(--icon="$icon")
 "$tools/bin/elf2nro" "$out/$PORT_TARGET" "$sd/$PORT_TARGET.nro" --nacp="$out/$PORT_TARGET.nacp" ${icon_args[@]+"${icon_args[@]}"}
 "$python" tools/verify_switch.py "$out/$PORT_TARGET" "$sd/$PORT_TARGET.nro"
-cp "tools/$PORT_CONFIG" "$sd/$PORT_CONFIG"
+[ -z "${PORT_CONFIG:-}" ] || cp "tools/$PORT_CONFIG" "$sd/$PORT_CONFIG"   # the generic runner has none
 [ -f "$sd/controls.ini" ] || cp "ports/$id/switch/controls.ini" "$sd/controls.ini"   # keeps the player's edits
 ls -la "$sd"

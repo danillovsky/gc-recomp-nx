@@ -1,0 +1,1438 @@
+--- a/cmake/gcbe.cmake
++++ b/cmake/gcbe.cmake
+@@ -10,6 +10,7 @@
+     ${gcbe_root}/recompiler/a64_backend.cpp
+     ${gcbe_root}/recompiler/a64_sched.cpp
+     ${gcbe_root}/recompiler/a64_translate.cpp
++    ${gcbe_root}/recompiler/analysis.cpp
+     ${gcbe_root}/recompiler/discover.cpp
+     ${gcbe_root}/recompiler/program.cpp
+     ${gcbe_root}/recompiler/image.cpp
+--- a/frontend/include/gcrt/frontend.hpp
++++ b/frontend/include/gcrt/frontend.hpp
+@@ -16,6 +16,19 @@
+     // Without a function list the functions are found in the executable.
+     const char* symbols = nullptr;
+     const char* config = nullptr;
++    // Without a function list: the translator works out what a configuration written by hand
++    // would say (the functions the discovery leaves out, the registers the game keeps globals
++    // in; recompiler/analysis.hpp). For a disc nobody has prepared.
++    bool analyze = false;
++    // With analyze: learned.cfg beside the translation cache joins the configuration. When the
++    // game calls an address that holds code the translation lacks, the function is added to that
++    // file and the game starts again with it translated (on the Switch the player starts it
++    // again). GCRT_LEARN=0 turns the learning off.
++    bool learn = false;
++    // The frame height is the game's to tell: efb_height is where the first start begins. When
++    // the game copies frames of another height to the screen, the height is noted in frame.cfg
++    // beside the translation cache and used from the next start on (a Mac starts again at once).
++    bool learn_frame_height = false;
+     // A controller layout file: lines "gamecube_button = sdl_button[+sdl_button...]" (see
+     // Pads::mapping in frontend.cpp). Missing file or lines keep the defaults.
+     const char* controls = nullptr;
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -26,6 +26,7 @@
+ #ifdef GCRT_WITH_GCBE
+ #include "../../tools/nav.hpp"
+ #include "a64_translate.hpp"
++#include "analysis.hpp"
+ #include "gcbe/blob.h"
+ #include "gcbe/loader.h"
+ #include "gcbe/modules.hpp"
+@@ -744,6 +745,84 @@
+     });
+     const auto s = renderer.program_builder();
+     log("Prepared %zu shaders in %.1f s (%zu failed)\n", s.built + s.internal_built, (now_ns() - start) / 1e9, s.failed);
++}
++
++// Learning (GameInfo::learn): the game called an address the translation has no function for.
++// When the address is in the executable's code and reads as a function, it joins learned.cfg and
++// the game starts again; the cache's key covers that file, so the start translates it.
++struct Learning {
++    std::string path;                                            // cache/learned.cfg
++    std::vector<std::pair<std::uint32_t, std::uint32_t>> text;   // the executable's code sections
++    std::string self;                                            // this program, to start again
++    std::vector<std::string> arguments;
++    std::string frame;                                           // cache/frame.cfg (learn_frame)
++} learning;
++
++// Ends this run and starts the program again with what was just learned (not on the Switch,
++// where leaving the program goes back to the menu). Returns when it cannot.
++void start_again(const char* why) {
++#ifdef __SWITCH__
++    (void)why;
++#else
++    const char* count = std::getenv("GCRT_LEARN_RESTARTS");
++    const int restarts = count ? std::atoi(count) : 0;
++    if (restarts >= 16 || learning.self.empty()) return;
++    setenv("GCRT_LEARN_RESTARTS", std::to_string(restarts + 1).c_str(), 1);
++    std::vector<char*> argv;
++    for (std::string& a : learning.arguments) argv.push_back(a.data());
++    argv.push_back(nullptr);
++    log("learning: starting again (%d): %s\n", restarts + 1, why);
++    std::fflush(nullptr);
++    execv(learning.self.c_str(), argv.data());
++#endif
++}
++
++// GameInfo::learn_frame_height: the game's frames have this height (StarletOptions::frame_height).
++void learn_frame(int height) {
++    FILE* f = std::fopen(learning.frame.c_str(), "w");
++    if (!f) return;
++    std::fprintf(f, "efb_height %d\n", height);
++    std::fclose(f);
++    log("learning: the game's frames are %d lines tall, not what this run drew; noted in %s for the next start\n", height,
++        learning.frame.c_str());
++    start_again("frame height");
++}
++
++void learn_function(std::uint32_t target, std::uint32_t lr) {
++    std::uint32_t end = 0;
++    for (const auto& [from, to] : learning.text)
++        if (target >= from && target < to) end = to;
++    if (!end || (target & 3)) return;   // code the game loaded or made itself: not the executable's
++    const std::uint32_t size = gcr::function_extent(target, end, [&](std::uint32_t at, std::uint32_t& w) {
++        w = read32(at);
++        return true;
++    });
++    if (!size) {
++        log("learning: %08x (called from %08x) does not read as a function\n", target, lr);
++        return;
++    }
++    char line[64];
++    std::snprintf(line, sizeof line, "function 0x%08X 0x%X fn_%08X", target, size, target);
++    std::string known;
++    if (FILE* f = std::fopen(learning.path.c_str(), "rb")) {
++        for (int c; (c = std::fgetc(f)) != EOF;) known.push_back(static_cast<char>(c));
++        std::fclose(f);
++    }
++    char address[16];
++    std::snprintf(address, sizeof address, "0x%08X ", target);
++    if (known.find(address) != std::string::npos) {
++        log("learning: %08x is in learned.cfg already and the translation still lacks it\n", target);
++        return;
++    }
++    FILE* f = std::fopen(learning.path.c_str(), "ab");
++    if (!f) return;
++    std::fprintf(f, "%s\n", line);
++    std::fclose(f);
++    log("learning: the game called %08x (from %08x), which the translation lacks; added \"%s\" to %s\n", target, lr, line,
++        learning.path.c_str());
++    start_again("a function the translation lacked");
++    fatal("the translation lacked a function the game calls (%08x). It is noted now: start the game again and it is translated",
++          target);
+ }
+ 
+ // The game's code from the player's disc: cache/<ID>.gcbe while it was made from this
+@@ -774,6 +853,30 @@
+             std::fclose(f);
+         }
+     }
++    // The same for what the game taught at run time, then the mark of an analysed translation
++    // (ports/common/translate.cpp builds the same key).
++    const bool analyze = game.analyze && !game.symbols;
++    const char* learn_off = std::getenv("GCRT_LEARN");
++    const bool learn = analyze && game.learn && !(learn_off && learn_off[0] == '0');
++    const std::string learned = cache + "/learned.cfg";
++    if (learn) {
++        if (FILE* f = std::fopen(learned.c_str(), "rb")) {
++            module_key.push_back(0);
++            for (int c; (c = std::fgetc(f)) != EOF;) module_key.push_back(static_cast<std::uint8_t>(c));
++            std::fclose(f);
++        }
++        learning.path = learned;
++        learning.text.clear();
++        for (unsigned n = 0; n < 7 && dol.size() >= 0x100; ++n) {
++            auto be32 = [&](std::size_t at) {
++                return std::uint32_t(dol[at]) << 24 | std::uint32_t(dol[at + 1]) << 16 | std::uint32_t(dol[at + 2]) << 8 | dol[at + 3];
++            };
++            const std::uint32_t address = be32(0x48 + n * 4), size = be32(0x90 + n * 4);
++            if (size) learning.text.push_back({address, address + size});
++        }
++        missing_function_hook = learn_function;
++    }
++    if (analyze) gcbe::analysis_key(module_key);
+     gcbe::source_sha1(dol, module_key, sha1);
+     const std::string path = cache + "/" + std::string(reinterpret_cast<const char*>(header.data()), 6) + ".gcbe";
+     const bool cached = gcbe_cache_valid(path.c_str(), sha1, (game.symbols ? 0 : GCBE_FLAG_DISCOVERED) | GCBE_FLAGS_PLATFORM);
+@@ -794,15 +897,18 @@
+         request.module_key = std::move(module_key);
+         if (game.symbols) request.symbols = game.symbols;
+         if (game.config) request.config = game.config;
++        request.analyze = analyze;
++        if (learn) request.extra_config = learned;
+         request.out = path;
+         std::atomic<std::size_t> done{0}, total{1};
+         std::atomic<bool> finished{false};
+         bool ok = false;
+         std::string failure;
+         gcbe::Stats stats;
++        gcbe::AnalysisResult found;
+         const std::uint64_t start = now_ns();
+         std::thread worker([&] {
+-            ok = gcbe::translate_files(request, stats, [&](std::size_t d, std::size_t t) { done = d; total = t; }, failure);
++            ok = gcbe::translate_files(request, stats, [&](std::size_t d, std::size_t t) { done = d; total = t; }, failure, &found);
+             finished = true;
+         });
+         while (!finished) {
+@@ -811,10 +917,22 @@
+             SDL_Delay(16);
+         }
+         worker.join();
++        if (!ok && learn && std::remove(learned.c_str()) == 0) {
++            // What the game taught does not translate: without it, as on the first launch.
++            log("%s: learned.cfg does not translate (%s); removed, translating without it\n", game.title, failure.c_str());
++            return translated_program(window, game, disc_path, cache, program, error);
++        }
+         if (!ok) {
+             error = "cannot translate the game's code: " + failure;
+             return false;
+         }
++        if (analyze) {
++            std::string shared;
++            for (unsigned r = 14; r < 32; ++r)
++                if (found.shared_gpr >> r & 1) shared += (shared.empty() ? "r" : ", r") + std::to_string(r);
++            log("%s: analysis added %zu functions the discovery left out; registers holding globals: %s\n", game.title,
++                found.functions, shared.empty() ? "none" : shared.c_str());
++        }
+ #ifdef __SWITCH__
+         log("%s: translated %zu functions (%zu KiB of code) in %.1f s\n", game.title, stats.functions, stats.code_bytes / 1024,
+             (now_ns() - start) / 1e9);
+@@ -852,6 +970,13 @@
+     }
+     setvbuf(stdout, nullptr, _IOLBF, 0);
+     handle_quit();
++#ifndef __SWITCH__
++    {   // For the learning's restart (learn_function).
++        char real[4096];
++        if (realpath(argv[0], real)) learning.self = real;
++        learning.arguments.assign(argv, argv + argc);
++    }
++#endif
+     std::string disc = argv[1], saves = argv[2], cache = argv[3], capture;
+     double seconds = 0;
+     unsigned capture_every = 60;
+@@ -941,7 +1066,20 @@
+     }
+ 
+     sg::GlesLimits limits;
+-    limits.efb.height = game.efb_height;
++    // The frame height: the game's own, when an earlier start learned it (learn_frame).
++    int efb_height = game.efb_height;
++    if (game.learn_frame_height) {
++        learning.frame = cache + "/frame.cfg";
++        if (FILE* f = std::fopen(learning.frame.c_str(), "r")) {
++            int height = 0;
++            if (std::fscanf(f, "efb_height %d", &height) == 1 && height >= 200 && height <= 528 && height % 2 == 0) {
++                log("%s: frame height %d, learned from the game on an earlier start (%s)\n", game.title, height, learning.frame.c_str());
++                efb_height = height;
++            }
++            std::fclose(f);
++        }
++    }
++    limits.efb.height = efb_height;
+     bool widescreen = game.widescreen;
+     if (const char* w = std::getenv("GCRT_WIDESCREEN")) widescreen = *w == '1';
+     if (widescreen) {
+@@ -984,7 +1122,7 @@
+             if (picture.automatic()) render_scale_control = std::make_unique<sg::RenderScaleControl>(picture.least, picture.most, picture.start);
+         }
+         const int halves = limits.render_divisor == 2 ? 1 : limits.render_scale ? limits.render_scale : 2;
+-        log("%s: drawn at %dx%d (%.1fx%s), anisotropy %d\n", game.title, 640 * halves / 2, game.efb_height * halves / 2, halves / 2.0,
++        log("%s: drawn at %dx%d (%.1fx%s), anisotropy %d\n", game.title, 640 * halves / 2, efb_height * halves / 2, halves / 2.0,
+             render_scale_control ? ", moved between 1.0x and that by what frames cost" : "", picture.anisotropy);
+     }
+     limits.direct.program_cache = cache;
+@@ -1043,10 +1181,12 @@
+     if (prebuilt_shaders) prebuild_programs(renderer, display.window);
+     else if (background_shaders) renderer.build_programs_in_background();
+     else prepare_programs(renderer, display.window);
+-    static StarletRenderer adapter(renderer, game.efb_height);
++    static StarletRenderer adapter(renderer, efb_height);
+     if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
+     StarletOptions gx;
+-    gx.efb_height = game.efb_height;
++    gx.efb_height = efb_height;
++    if (game.learn_frame_height) gx.frame_height = learn_frame;
++    gx.tolerant = game.analyze;
+     gx.merge_primitives = true;
+     gx.skip_draws = no_draw;
+     gx.draw_rate = draw_rate;
+--- a/recompiler/a64_backend.cpp
++++ b/recompiler/a64_backend.cpp
+@@ -24,6 +24,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstddef>
++#include <cstdlib>
+ #include <cstdio>
+ #include <cstring>
+ #include <deque>
+@@ -74,16 +75,18 @@
+ constexpr std::uint32_t kPassGpr = 0x000007FAu, kPassFpr = 0x000001FEu;
+ constexpr std::uint32_t kPassRetGpr = 0x0000001Au, kPassRetFpr = 0x00000006u;
+ 
+-VSet sync_mask(bool exact, Sync kind = Sync::full) {
++// `shared`: registers the game keeps globals in (Program::shared_gpr). They go through the
++// context at every call and return, as r2 and r13 do.
++VSet sync_mask(bool exact, std::uint32_t shared, Sync kind = Sync::full) {
+     if (exact) return VSet::all();
+     VSet s;
+     if (kind == Sync::ret) {
+-        s.a = kRetGpr;
++        s.a = kRetGpr | shared;
+         s.b = 0x18u;   // SO, OV
+         s.f = kRetFpr | (std::uint64_t(kRetFpr) << 32);
+         return s;
+     }
+-    s.a = (kVolatileGpr | kSharedGpr) | (std::uint64_t(kind == Sync::call ? kAbiCr : kVolatileCr) << 32);
++    s.a = (kVolatileGpr | kSharedGpr | shared) | (std::uint64_t(kind == Sync::call ? kAbiCr : kVolatileCr) << 32);
+     s.b = kind == Sync::call ? 0x1Bu : 0x1Fu;   // LR, CTR, CA, SO, OV
+     s.f = kVolatileFpr | (std::uint64_t(kVolatileFpr) << 32);
+     return s;
+@@ -317,6 +320,11 @@
+     void path(int target, unsigned flags, VSet uses = {}, VSet defs = {}, int callee = -1);
+     std::vector<VSet> observed(bool callers, bool callee_reads) const;
+     VSet sync(const Path& p) const { return (p.flags & P_RET) ? ret_ : (p.flags & P_ABI) ? abi_ : mask_; }
++    // What a path reloads of what it synchronises: all but held_, unless it calls a subroutine
++    // of this routine, which works on the same registers.
++    bool open(int callee) const { return callee >= 0 && p_.open.count(p_.functions[static_cast<std::size_t>(callee)].start); }
++    // An instruction the runtime executes (a site) may load any register: all of them.
++    VSet resync(const Path& p) const { return (!(p.flags & P_ABI) || open(p.callee)) ? sync(p) : sync(p) - held_; }
+     // Index of the translated function starting at target (-1: none).
+     int callee_at(std::uint32_t target) const {
+         auto it = p_.by_start.find(target);
+@@ -477,6 +485,13 @@
+     std::set<std::uint32_t> label_pcs_;
+     std::vector<Info> info_;
+     VSet mask_, abi_, ret_, across_, written_, used_, end_uses_;
++    // An exact function among functions that are not: the state the EABI has a callee preserve
++    // (r14-r31 but the shared ones, f14-f31, CR2-CR4). The others keep theirs out of the context,
++    // and one that saves a whole context leaves its own there, so after a call this function
++    // goes on with its own copy instead of reloading it (but after a call to a subroutine of its
++    // own, Program::open); it still stores what it wrote before calls and at returns. What a
++    // subroutine only read, and something it called then saved a context over, comes back wrong.
++    VSet held_;
+     bool ended_ = false, has_calls_ = false;
+ 
+     int ireg_[NI], islot_[NI], freg_[NF], fslot_[NF];
+@@ -594,9 +609,14 @@
+     analyzing_ = true;
+     forget_all();
+     info_.assign(n_ + 1, Info{});
+-    mask_ = sync_mask(f_.exact);
+-    abi_ = sync_mask(f_.exact, Sync::call);
+-    ret_ = sync_mask(f_.exact, Sync::ret);
++    mask_ = sync_mask(f_.exact, p_.shared_gpr);
++    abi_ = sync_mask(f_.exact, p_.shared_gpr, Sync::call);
++    ret_ = sync_mask(f_.exact, p_.shared_gpr, Sync::ret);
++    held_ = VSet{};
++    if (f_.exact && !p_.exact) {
++        held_.a = (0xFFFFC000u & ~p_.shared_gpr) | (std::uint64_t(~kVolatileCr) << 32);
++        held_.f = 0xFFFFC000u | (std::uint64_t(0xFFFFC000u) << 32);
++    }
+     for (std::size_t k = 0; k < n_; ++k) {
+         k_ = k;
+         iscr_ = fscr_ = 0;
+@@ -638,7 +658,7 @@
+                 VSet u = p.uses, d = p.defs;
+                 if (p.callee >= 0) u |= sums_[static_cast<std::size_t>(p.callee)].in;
+                 if (p.flags & P_RET) u |= out_regs_;
+-                if (p.flags & P_RELOAD) d |= sync(p);
++                if (p.flags & P_RELOAD) d |= resync(p);
+                 if (p.flags & P_RELOAD_ALL) d |= VSet::all();
+                 l |= u | (t - d);
+             }
+@@ -668,7 +688,7 @@
+             for (auto& p : info_[k].paths) {
+                 VSet po = out;
+                 if (p.flags & P_RELOAD) {
+-                    po = out - sync(p);
++                    po = out - resync(p);
+                     if (p.callee >= 0) po |= returned(k, p);
+                 }
+                 if (p.flags & P_RELOAD_ALL) { po = VSet{}; po.add_i(V_R + 3); }
+@@ -696,7 +716,7 @@
+             for (auto& p : info_[k].paths) {
+                 VSet po = out;
+                 if (p.flags & P_RELOAD) {
+-                    po = out - sync(p);
++                    po = out - resync(p);
+                     if (p.callee >= 0) po |= returned(k, p);
+                 }
+                 if (p.flags & P_RELOAD_ALL) { po = VSet{}; po.add_i(V_R + 3); }
+@@ -753,7 +773,7 @@
+             if (p.flags & (P_FLUSH | P_FLUSH_ALL)) info_[k].flush = f;
+             if (p.flags & P_LR_IMM) f = f - lr;   // LR is stored as the return address
+             p.uses |= f;
+-            if (p.flags & P_RELOAD) p.defs |= sync(p);
++            if (p.flags & P_RELOAD) p.defs |= resync(p);
+             if (p.flags & P_RELOAD_ALL) p.defs |= VSet::all();
+         }
+     }
+@@ -2925,12 +2945,12 @@
+         for (unsigned v = 0; v < NF; ++v)
+             if (stored.has_f(v)) a_.strd(static_cast<unsigned>(arg_reg_f(v)), xc_, ctx_off_f(v));
+         arg_moves(s.out & after, false);
+-        reload((abi_ & after) - s.out);
++        reload(((open(callee) ? abi_ : abi_ - held_) & after) - s.out);
+     } else {
+         a_.movx(0, xc_);
+         a_.mov32(1, site(pc) ? pc : target);
+         call_import(site(pc) ? I_CALL_SITE : I_CALL);
+-        reload(abi_ & after);
++        reload((abi_ - held_) & after);
+     }
+ }
+ 
+@@ -2988,7 +3008,7 @@
+     a_.mov(1, kT0);
+     a_.movx(0, xc_);
+     call_import(I_CALL);
+-    reload(abi_ & info_[k_ + 1].live_in);
++    reload((abi_ - held_) & info_[k_ + 1].live_in);
+ }
+ 
+ void Compiler::emit_switch(std::uint32_t pc) {
+--- a/recompiler/a64_translate.cpp
++++ b/recompiler/a64_translate.cpp
+@@ -1,11 +1,15 @@
+ #include "a64_translate.hpp"
+ 
++#include "analysis.hpp"
++
+ #include "discover.hpp"
+ #include "gcbe/blob.h"
+ #include "image.hpp"
+ #include "program.hpp"
+ 
++#include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
+ 
+ namespace gcbe {
+ 
+@@ -15,7 +19,13 @@
+     sha1(keyed.data(), keyed.size(), out);
+ }
+ 
+-bool translate_files(const Request& request, Stats& stats, const Progress& progress, std::string& error) {
++void analysis_key(std::vector<std::uint8_t>& module_key) {
++    static const char mark[] = "\0gcbe-analysis-4";
++    module_key.insert(module_key.end(), mark, mark + sizeof mark - 1);
++}
++
++bool translate_files(const Request& request, Stats& stats, const Progress& progress, std::string& error,
++                     AnalysisResult* analysis) {
+     gcr::Image image;
+     if (!(!request.dol_bytes.empty() ? image.load_dol_bytes(request.dol_bytes, error)
+           : request.disc.empty()     ? image.load_dol(request.dol, error)
+@@ -28,8 +38,40 @@
+     else if (!gcr::load_dtk_symbols(request.symbols, symbols, error)) return false;
+     gcr::Config config;
+     if (!request.config.empty() && !gcr::load_config(request.config, config, error)) return false;
++    if (!request.extra_config.empty()) {
++        if (std::FILE* f = std::fopen(request.extra_config.c_str(), "rb")) {
++            std::fclose(f);
++            if (!gcr::load_config(request.extra_config, config, error)) return false;
++        }
++    }
+     gcr::Program program;
+     gcr::ProgramOptions po;
++    if (request.analyze && options.discovered) {
++        const gcr::Analysis found = gcr::analyze(image, symbols);
++        AnalysisResult result;
++        // Development: GCBE_ANALYSIS_FUNCTIONS=0 leaves the functions out, so that the game runs
++        // into them and the frontend's learning has something to learn.
++        const char* functions = std::getenv("GCBE_ANALYSIS_FUNCTIONS");
++        for (const gcr::FunctionSymbol& f : found.functions) {
++            if (functions && functions[0] == '0') break;
++            const bool known = std::any_of(config.functions.begin(), config.functions.end(), [&](const gcr::FunctionSymbol& c) {
++                return f.address < c.address + c.size && c.address < f.address + f.size;
++            });
++            if (known || config.skip.count(f.address)) continue;
++            config.functions.push_back(f);
++            ++result.functions;
++        }
++        if (!request.exact) {
++            result.shared_gpr = po.shared_gpr = found.shared_gpr;
++            // Development: GCBE_ANALYSIS_EXACT=0 leaves the exact functions out, for A/B checks.
++            const char* exact = std::getenv("GCBE_ANALYSIS_EXACT");
++            if (!exact || exact[0] != '0') {
++                for (std::uint32_t start : found.exact) result.exact += config.exact.emplace(start, true).second;
++                po.open = found.open;
++            }
++        }
++        if (analysis) *analysis = result;
++    }
+     po.exact = request.exact;
+     po.natives = request.natives;
+     if (!gcr::build_program(image, symbols, config, po, program, error)) return false;
+--- a/recompiler/a64_translate.hpp
++++ b/recompiler/a64_translate.hpp
+@@ -20,13 +20,30 @@
+     Options options;
+     bool exact = false;   // every function synchronises all registers (gekko-recomp --exact)
+     bool natives = true;  // false: translate recognised SDK functions too (gcbe --no-natives)
++    // Work out from the executable what a configuration written by hand would say (analysis.hpp):
++    // the functions the discovery leaves out and the registers that hold globals. For a disc
++    // without a function list. The caller marks the image's source key with analysis_key().
++    bool analyze = false;
++    std::string extra_config;   // a second configuration file, read after `config`; may be missing
+ };
+ 
++// What translate_files found with Request::analyze.
++struct AnalysisResult {
++    std::size_t functions = 0;      // functions added
++    std::uint32_t shared_gpr = 0;   // registers treated as globals
++    std::size_t exact = 0;          // functions translated exactly: assembly outside the EABI
++};
++
++// Appends the mark of an analysed translation to a module key, so that an image made without
++// the analysis is not taken for one made with it.
++void analysis_key(std::vector<std::uint8_t>& module_key);
++
+ // The blob's source key (gcbe_cache_valid): SHA-1 of the DOL followed by the module key, so a
+ // disc without modules keeps the DOL's own hash and a launch need not read the modules to check it.
+ void source_sha1(const std::vector<std::uint8_t>& dol, const std::vector<std::uint8_t>& module_key, std::uint8_t out[20]);
+ 
+ // Writes `out` atomically (temporary file, then rename).
+-bool translate_files(const Request& request, Stats& stats, const Progress& progress, std::string& error);
++bool translate_files(const Request& request, Stats& stats, const Progress& progress, std::string& error,
++                     AnalysisResult* analysis = nullptr);
+ 
+ } // namespace gcbe
+--- a/recompiler/emit.hpp
++++ b/recompiler/emit.hpp
+@@ -27,6 +27,9 @@
+     std::set<std::uint32_t> save_context;             // Callees with OSSaveContext semantics.
+     std::vector<std::uint32_t> code_pointers;         // Sorted data words that point into text.
+     bool check_returns = false;                       // Emit LR checks at returns.
++    std::uint32_t shared_gpr = 0;                     // Bit N: rN holds a global, like r2 and r13 (analysis.hpp).
++    bool exact = false;                               // Every function is exact (--exact), not just some.
++    std::set<std::uint32_t> open;                     // Entries inside a routine that share every register with it (analysis.hpp).
+ 
+     const Function* function_at(std::uint32_t start) const {
+         auto it = by_start.find(start);
+--- a/recompiler/program.cpp
++++ b/recompiler/program.cpp
+@@ -87,6 +87,10 @@
+ 
+     program.image = &image;
+     program.check_returns = options.check_returns;
++    program.shared_gpr = options.shared_gpr;
++    program.exact = options.exact;
++    program.open.clear();
++    program.open.insert(options.open.begin(), options.open.end());
+     program.functions.clear();
+     for (auto& [a, f] : by_start) program.functions.push_back(f);
+     add_call_targets(image, program.functions);
+--- a/recompiler/program.hpp
++++ b/recompiler/program.hpp
+@@ -16,6 +16,8 @@
+     bool check_returns = false;
+     bool exact = false;
+     bool natives = true;   // replace recognised SDK functions (natives.hpp)
++    std::uint32_t shared_gpr = 0;   // Program::shared_gpr
++    std::vector<std::uint32_t> open;   // Program::open
+ };
+ 
+ bool build_program(const Image& image, const std::vector<FunctionSymbol>& symbols, const Config& config,
+--- a/runtime/include/gcrt/gx_starlet.hpp
++++ b/runtime/include/gcrt/gx_starlet.hpp
+@@ -42,6 +42,14 @@
+ 
+ struct StarletOptions {
+     int efb_height = 480;
++    // GX thread, once: the game copies frames of another height to the screen than efb_height
++    // (60 display copies in a row, full width from row 0, all of that height). The renderer's
++    // frame cannot change while it runs; the frontend notes the height for the next start.
++    void (*frame_height)(int height) = nullptr;
++    // A copy of the frame to a texture in a form the renderer does not support is left out (the
++    // texture keeps what it held; each kind is logged once) instead of ending the game: an
++    // effect goes missing, the game goes on. For a disc nobody has prepared.
++    bool tolerant = false;
+     bool merge_primitives = false;
+     // Development: decode without drawing (copies and presentation still run), to measure
+     // what the draws cost the other threads.
+--- a/runtime/include/gcrt/runtime.hpp
++++ b/runtime/include/gcrt/runtime.hpp
+@@ -63,6 +63,10 @@
+ 
+ // ---- Diagnostics --------------------------------------------------------------------
+ [[noreturn]] void fatal(const char* format, ...);
++// A call reached `target`, where the translation has no function. The hook may record the
++// address and end the process (the frontend's learning, GameInfo::learn); when it returns, the
++// call is fatal as before.
++extern void (*missing_function_hook)(std::uint32_t target, std::uint32_t lr);
+ void log(const char* format, ...);
+ extern int verbosity;
+ 
+--- a/runtime/src/cpu.cpp
++++ b/runtime/src/cpu.cpp
+@@ -40,6 +40,8 @@
+     std::abort();
+ }
+ 
++void (*missing_function_hook)(std::uint32_t target, std::uint32_t lr) = nullptr;
++
+ namespace {
+ std::uint32_t sprs[1024];
+ std::uint64_t tb_offset = 0;          // timebase = ticks(now) + offset
+@@ -271,7 +273,10 @@
+ 
+ void gc_call(gc_ctx* c, uint32_t target) {
+     gc_func f = lookup(target);
+-    if (!f) fatal("call to %08x: no recompiled function there (lr %08x)", target, c->lr);
++    if (!f) {
++        if (missing_function_hook) missing_function_hook(target, c->lr);
++        fatal("call to %08x: no recompiled function there (lr %08x)", target, c->lr);
++    }
+     f(c);
+ }
+ 
+--- a/runtime/src/gx_starlet.cpp
++++ b/runtime/src/gx_starlet.cpp
+@@ -5,6 +5,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <algorithm>
+ #include <string>
+ #include <map>
+ #include <memory>
+@@ -93,6 +94,12 @@
+ struct Sink final : sg::CommandSink {
+     GxRenderer* renderer = nullptr;
+     bool skip_draws = false;
++    // StarletOptions::frame_height and what it is measured against.
++    void (*frame_height)(int height) = nullptr;
++    int frame_layout = 480, other_height = 0;
++    unsigned other_copies = 0;
++    bool tolerant = false;                        // StarletOptions::tolerant
++    std::map<std::string, unsigned> left_out;     // kinds of copies left out, and how many
+     sg::Decoder* decoder = nullptr;
+     // Whether the current frame draws. A frame ends at its display copy; the next one goes by its
+     // draw pass (begin_draw_pass) if it has one.
+@@ -176,6 +183,20 @@
+         std::uint32_t destination = (state.bp(0x4B) & 0x00FFFFFFu) << 5;
+         if (command & 0x4000) {
+             ++stats.display_copies;
++            if (frame_height) {
++                const int height = int((state.bp(0x4A) >> 10) & 1023) + 1;
++                const bool whole = !(state.bp(0x49) & 0xFFFFF) && (state.bp(0x4A) & 1023) + 1 == 640;
++                if (!whole || height == frame_layout || height % 2 || height < 200) {
++                    other_copies = 0;
++                } else if (height != other_height) {
++                    other_height = height;
++                    other_copies = 1;
++                } else if (++other_copies == 60) {
++                    const auto tell = frame_height;
++                    frame_height = nullptr;
++                    tell(height);
++                }
++            }
+             if (rate.drawing) {
+                 ++stats.drawn_frames;
+                 sg::DisplayCopy plan = sg::plan_display_copy(state, {source, size, stride, command & 3}, clear);
+@@ -188,7 +209,21 @@
+             ++stats.texture_copies;
+             // The SDK selects the Z24 pixel format just for depth copies.
+             bool depth = (state.bp(0x43) & 7) == 3;
+-            sg::TextureCopy plan = sg::plan_texture_copy(state, {source, size, stride, (0x52u << 24) | command, depth}, clear);
++            sg::TextureCopy plan;
++            if (!tolerant) {
++                plan = sg::plan_texture_copy(state, {source, size, stride, (0x52u << 24) | command, depth}, clear);
++            } else {
++                try {
++                    plan = sg::plan_texture_copy(state, {source, size, stride, (0x52u << 24) | command, depth}, clear);
++                } catch (const std::exception& e) {
++                    // The registers differ from copy to copy; the kind is the text before them.
++                    std::string kind = e.what();
++                    kind.resize(std::min(kind.size(), kind.find(':')));
++                    if (!left_out[kind]++ && left_out.size() <= 8)
++                        log("gx: a texture copy the renderer does not support is left out from here on (%s)\n", e.what());
++                    return;
++                }
++            }
+             static const bool log_copies = std::getenv("GCRT_GX_LOGCOPIES") != nullptr;
+             static std::map<std::uint64_t, unsigned> seen;
+             if (log_copies) copy_targets[destination] = plan.format;
+@@ -209,6 +244,9 @@
+     Backend(GxRenderer* renderer, StarletOptions options) {
+         sink.renderer = renderer;
+         sink.skip_draws = options.skip_draws;
++        sink.frame_height = options.frame_height;
++        sink.frame_layout = options.efb_height;
++        sink.tolerant = options.tolerant;
+         draw_gap_ns = options.draw_rate ? 1000000000ull / options.draw_rate : 0;
+         sg::Limits limits;
+         limits.merge_primitives = options.merge_primitives;
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -68,6 +68,14 @@
+     target_include_directories(gc-discover-test PRIVATE ../recompiler)
+     target_link_libraries(gc-discover-test PRIVATE starlet_disc)
+     add_test(NAME discover COMMAND gc-discover-test)
++
++    # The translator's analysis on a generated DOL: functions the discovery leaves out and a
++    # register that holds a global.
++    add_executable(gc-analysis-test analysis_run.cpp ../recompiler/analysis.cpp ../recompiler/discover.cpp
++        ../recompiler/image.cpp ../recompiler/ppc.cpp)
++    target_include_directories(gc-analysis-test PRIVATE ../recompiler)
++    target_link_libraries(gc-analysis-test PRIVATE starlet_disc)
++    add_test(NAME analysis COMMAND gc-analysis-test)
+ endif()
+ 
+ # Batch triage: stop reasons read from headless output.
+--- /dev/null
++++ b/recompiler/analysis.cpp
+@@ -0,0 +1,415 @@
++// See analysis.hpp.
++#include "analysis.hpp"
++
++#include "discover.hpp"
++
++#include <algorithm>
++#include <map>
++#include <set>
++
++namespace gcr {
++
++namespace {
++
++// Bits of r0-r31 an instruction reads and writes. Floating-point and paired-single operands do
++// not count; an update form writes its base.
++void gpr_effects(Op op, Insn i, std::uint32_t& uses, std::uint32_t& defs) {
++    const std::uint32_t d = 1u << i.rd(), a = 1u << i.ra(), b = 1u << i.rb();
++    const std::uint32_t a0 = i.ra() ? a : 0;   // (rA|0)
++    uses = defs = 0;
++    switch (op) {
++    case Op::addi: case Op::addis: uses = a0; defs = d; break;
++    case Op::mulli: case Op::subfic: case Op::addic: case Op::addic_rc: uses = a; defs = d; break;
++    case Op::cmpi: case Op::cmpli: case Op::twi: uses = a; break;
++    case Op::cmp: case Op::cmpl: case Op::tw: uses = a | b; break;
++    case Op::ori: case Op::oris: case Op::xori: case Op::xoris: case Op::andi_rc: case Op::andis_rc:
++    case Op::rlwinm: case Op::srawi: case Op::cntlzw: case Op::extsh: case Op::extsb:
++        uses = d; defs = a; break;
++    case Op::rlwimi: uses = d | a; defs = a; break;
++    case Op::rlwnm: case Op::and_: case Op::andc: case Op::or_: case Op::orc: case Op::xor_: case Op::nor: case Op::nand:
++    case Op::eqv: case Op::slw: case Op::srw: case Op::sraw:
++        uses = d | b; defs = a; break;
++    case Op::add: case Op::addc: case Op::adde: case Op::subf: case Op::subfc: case Op::subfe: case Op::mullw:
++    case Op::mulhw: case Op::mulhwu: case Op::divw: case Op::divwu:
++        uses = a | b; defs = d; break;
++    case Op::neg: case Op::addze: case Op::addme: case Op::subfze: case Op::subfme: uses = a; defs = d; break;
++    case Op::lwz: case Op::lbz: case Op::lhz: case Op::lha: uses = a0; defs = d; break;
++    case Op::lwzu: case Op::lbzu: case Op::lhzu: case Op::lhau: uses = a; defs = d | a; break;
++    case Op::lwzx: case Op::lbzx: case Op::lhzx: case Op::lhax: case Op::lwbrx: case Op::lhbrx: case Op::lwarx:
++        uses = a0 | b; defs = d; break;
++    case Op::lwzux: case Op::lbzux: case Op::lhzux: case Op::lhaux: uses = a | b; defs = d | a; break;
++    case Op::stw: case Op::stb: case Op::sth: uses = d | a0; break;
++    case Op::stwu: case Op::stbu: case Op::sthu: uses = d | a; defs = a; break;
++    case Op::stwx: case Op::stbx: case Op::sthx: case Op::stwbrx: case Op::sthbrx: case Op::stwcx: uses = d | a0 | b; break;
++    case Op::stwux: case Op::stbux: case Op::sthux: uses = d | a | b; defs = a; break;
++    case Op::lmw: uses = a0; defs = ~0u << i.rd(); break;
++    case Op::stmw: uses = a0 | (~0u << i.rd()); break;
++    case Op::lfs: case Op::lfd: case Op::stfs: case Op::stfd: case Op::psq_l: case Op::psq_st: uses = a0; break;
++    case Op::lfsu: case Op::lfdu: case Op::stfsu: case Op::stfdu: case Op::psq_lu: case Op::psq_stu: uses = a; defs = a; break;
++    case Op::lfsx: case Op::lfdx: case Op::stfsx: case Op::stfdx: case Op::stfiwx: case Op::psq_lx: case Op::psq_stx:
++    case Op::dcbz: case Op::dcbz_l: case Op::dcbf: case Op::dcbi: case Op::dcbst: case Op::dcbt: case Op::dcbtst: case Op::icbi:
++        uses = a0 | b; break;
++    case Op::lfsux: case Op::lfdux: case Op::stfsux: case Op::stfdux: case Op::psq_lux: case Op::psq_stux:
++        uses = a | b; defs = a; break;
++    case Op::mfspr: case Op::mfcr: case Op::mfmsr: case Op::mftb: case Op::mfsr: defs = d; break;
++    case Op::mfsrin: uses = b; defs = d; break;
++    case Op::mtspr: case Op::mtcrf: case Op::mtmsr: case Op::mtsr: uses = d; break;
++    case Op::mtsrin: uses = d | b; break;
++    default: break;
++    }
++}
++
++// The floating-point registers an instruction reads and writes, as bits.
++void fpr_effects(Insn i, std::uint32_t& uses, std::uint32_t& defs) {
++    const std::uint32_t d = 1u << i.rd(), a = 1u << i.ra(), b = 1u << i.rb(), c = 1u << i.rc();
++    uses = defs = 0;
++    auto arithmetic = [&](std::uint32_t xo5) {   // the A forms, shared by 59, 63 and the paired singles
++        switch (xo5) {
++        case 18: case 20: case 21: uses = a | b; defs = d; break;            // div, sub, add
++        case 22: case 24: case 26: uses = b; defs = d; break;                // sqrt, res, rsqrte
++        case 25: uses = a | c; defs = d; break;                              // mul
++        case 23: case 28: case 29: case 30: case 31: uses = a | b | c; defs = d; break;   // sel, msub, madd, nmsub, nmadd
++        default: break;
++        }
++    };
++    switch (i.opcd()) {
++    case 48: case 49: case 50: case 51: case 56: case 57: defs = d; break;   // lfs lfsu lfd lfdu psq_l psq_lu
++    case 52: case 53: case 54: case 55: case 60: case 61: uses = d; break;   // stfs stfsu stfd stfdu psq_st psq_stu
++    case 31:
++        switch (i.xo10()) {
++        case 535: case 567: case 599: case 631: defs = d; break;             // lfsx lfsux lfdx lfdux
++        case 663: case 695: case 727: case 759: case 983: uses = d; break;   // stfsx stfsux stfdx stfdux stfiwx
++        default: break;
++        }
++        break;
++    case 59: arithmetic(i.xo5()); break;
++    case 63:
++        switch (i.xo10()) {
++        case 0: case 32: uses = a | b; break;                                 // fcmpu fcmpo
++        case 12: case 14: case 15: case 40: case 72: case 136: case 264: uses = b; defs = d; break;   // frsp fctiw fctiwz fneg fmr fnabs fabs
++        case 583: defs = d; break;                                            // mffs
++        case 711: uses = b; break;                                            // mtfsf
++        case 38: case 64: case 70: case 134: break;                           // mtfsb1 mcrfs mtfsb0 mtfsfi
++        default: arithmetic(i.xo5()); break;
++        }
++        break;
++    case 4:
++        switch (i.xo10()) {
++        case 0: case 32: case 64: case 96: uses = a | b; return;              // ps_cmp*
++        case 40: case 72: case 136: case 264: uses = b; defs = d; return;     // ps_neg ps_mr ps_nabs ps_abs
++        case 528: case 560: case 592: case 624: uses = a | b; defs = d; return;   // ps_merge*
++        case 1014: return;                                                    // dcbz_l
++        default: break;
++        }
++        switch (i.xo6()) {
++        case 6: case 38: defs = d; return;                                    // psq_lx psq_lux
++        case 7: case 39: uses = d; return;                                    // psq_stx psq_stux
++        default: break;
++        }
++        switch (i.xo5()) {
++        case 10: case 11: case 14: case 15: uses = a | b | c; defs = d; break;   // ps_sum0 ps_sum1 ps_madds0 ps_madds1
++        case 12: case 13: uses = a | c; defs = d; break;                      // ps_muls0 ps_muls1
++        default: arithmetic(i.xo5()); break;
++        }
++        break;
++    default: break;
++    }
++}
++
++constexpr std::uint32_t kSaved = 0xFFFFC000u;   // r14-r31 and f14-f31, what the EABI has a function preserve
++
++} // namespace
++
++Analysis analyze(const Image& image, const std::vector<FunctionSymbol>& discovered) {
++    Analysis out;
++    std::vector<FunctionSymbol> found = discovered;
++    std::sort(found.begin(), found.end(), [](const auto& x, const auto& y) { return x.address < y.address; });
++
++    // Code the discovery left out: every stretch between two functions, cut into functions.
++    auto word = [&](std::uint32_t at, std::uint32_t& w) {
++        if (!image.in_text(at)) return false;
++        w = image.read32(at);
++        return true;
++    };
++    auto gap = [&](std::uint32_t from, std::uint32_t to) {
++        for (std::uint32_t at = from; at < to;) {
++            if (image.read32(at) == 0) {   // alignment padding
++                at += 4;
++                continue;
++            }
++            const std::uint32_t size = function_extent(at, to, word);
++            if (!size) break;   // data, or a piece of code that does not stand as a function
++            char name[32];
++            std::snprintf(name, sizeof name, "fn_%08X", at);
++            out.functions.push_back({at, size, name});
++            at += size;
++        }
++    };
++    for (const Section& section : image.sections()) {
++        if (!section.text) continue;
++        std::uint32_t at = section.address;
++        const std::uint32_t end = section.address + section.size;
++        for (const FunctionSymbol& f : found) {
++            if (f.address < section.address || f.address >= end) continue;
++            if (f.address > at) gap(at, f.address);
++            at = std::max(at, f.address + f.size);
++        }
++        if (end > at) gap(at, end);
++    }
++
++    // Registers used as globals. The register save and restore helpers, and the functions that
++    // store or load a whole context (stmw/lmw off another base than the stack), read the saved
++    // registers by design and say nothing.
++    std::map<std::uint32_t, unsigned> helpers;   // entry of a _savegpr_N: N
++    std::set<std::uint32_t> save_entries;        // every entry of the save and restore helpers
++    for (const Entry& e : register_save_entries(image)) {
++        const Insn i{image.read32(e.address)};
++        if (decode(i) == Op::stw && i.ra() == 11) helpers[e.address] = i.rs();
++        save_entries.insert(e.address);
++    }
++    std::vector<FunctionSymbol> all = found;
++    all.insert(all.end(), out.functions.begin(), out.functions.end());
++    std::map<std::uint32_t, std::uint32_t> loose;   // start of a function: r14-r31 it uses without saving them
++    std::map<std::uint32_t, std::uint32_t> loose_f; // start of a function: f14-f31 it writes without saving them
++    for (const FunctionSymbol& f : all) {
++        if (!f.size || !image.in_text(f.address)) continue;
++        std::uint32_t saved = 0, written = 0, reads = 0, writes = 0;
++        std::uint32_t f_saved = 0, f_writes = 0, f_loaded = 0;   // the same for f14-f31; loaded off another base than the stack
++        bool context = false;
++        for (std::uint32_t at = f.address; at < f.address + f.size && !context; at += 4) {
++            const Insn i{image.read32(at)};
++            const Op op = decode(i);
++            if ((i.opcd() == 54 || i.opcd() == 60) && i.ra() == 1) {   // stfd, psq_st: a save in the frame
++                f_saved |= 1u << i.rs();
++            } else if (op == Op::b && i.lk()) {
++                const std::uint32_t target = (i.aa() ? 0 : at) + static_cast<std::uint32_t>(i.li());
++                const Insn first{image.in_text(target) ? image.read32(target) : 0};
++                if (first.opcd() == 54 && first.ra() == 11) f_saved |= ~0u << first.rs();   // _savefpr_N
++            } else {
++                std::uint32_t uses = 0, defs = 0;
++                fpr_effects(i, uses, defs);
++                const bool load = i.opcd() == 48 || i.opcd() == 50 || i.opcd() == 56;   // lfs, lfd, psq_l
++                if (!(load && i.ra() == 1)) f_writes |= defs & ~f_saved;   // not a restore
++                if (load && i.ra() != 1) f_loaded |= defs;
++            }
++            if (helpers.count(at)) context = true;   // the helpers themselves
++            if ((op == Op::stmw || op == Op::lmw) && i.ra() != 1) context = true;
++            if (op == Op::stw && i.ra() == 1) {   // a save in the frame
++                saved |= 1u << i.rs();
++                continue;
++            }
++            if (op == Op::stmw) {
++                saved |= ~0u << i.rs();
++                continue;
++            }
++            if (op == Op::b && i.lk()) {
++                const auto h = helpers.find((i.aa() ? 0 : at) + static_cast<std::uint32_t>(i.li()));
++                if (h != helpers.end()) saved |= ~0u << h->second;
++                continue;
++            }
++            std::uint32_t uses = 0, defs = 0;
++            gpr_effects(op, i, uses, defs);
++            reads |= uses & ~saved & ~written;
++            if (!((op == Op::lwz || op == Op::lmw) && i.ra() == 1)) writes |= defs & ~saved;   // not a restore
++            written |= defs;
++        }
++        if (context) continue;
++        if ((reads | writes) & kSaved) loose[f.address] = (reads | writes) & kSaved;
++        // But what loads a whole floating-point context (all of f14-f31 off a pointer).
++        if ((f_writes & kSaved) && (f_loaded & kSaved) != kSaved) loose_f[f.address] = f_writes & kSaved;
++        for (unsigned r = 14; r < 32; ++r) {
++            RegisterUse& u = out.registers[r];
++            if (saved >> r & 1) ++u.savers;
++            if (reads >> r & 1) ++u.readers;
++            if (writes >> r & 1) {
++                if (!u.writers++) u.first_writer = f.address;
++            }
++        }
++    }
++    // Every game has a few functions that read a saved register without a value of their own
++    // (start-up code, context switches written in assembly): two or three for most registers and
++    // some twenty for r31, against thousands of functions that save it. A register that holds a
++    // global is read that way by many functions and saved by few (GH4E69's r14: 38 against 88).
++    for (unsigned r = 14; r < 32; ++r) {
++        const RegisterUse& u = out.registers[r];
++        if (u.readers >= 16 && u.readers * 8 >= u.savers) out.shared_gpr |= 1u << r;
++    }
++    out.shared_gpr &= kSaved;
++
++    std::map<std::uint32_t, std::uint32_t> ends;   // start of a function: its end
++    for (const FunctionSymbol& f : all)
++        if (f.size) ends[f.address] = f.address + f.size;
++    auto containing = [&](std::uint32_t at) -> std::uint32_t {   // start of the function over `at`, or 0
++        auto it = ends.upper_bound(at);
++        if (it == ends.begin()) return 0;
++        --it;
++        return at < it->second ? it->first : 0;
++    };
++    auto always = [](Insn i) { return (i.bo() & 0x14) == 0x14; };
++    auto branch_target = [](Op op, Insn i, std::uint32_t at) {
++        return (i.aa() ? 0 : at) + static_cast<std::uint32_t>(op == Op::b ? i.li() : i.bd());
++    };
++    std::set<std::uint32_t> exact, open;
++
++    // A routine and its subroutines. A compiler calls functions at their start and jumps inside
++    // its own function only; a `bl` into the middle of a function, or a branch from one function
++    // into the middle of another, is assembly written by hand, where the code on both sides
++    // works on the same registers (a video decoder's transforms, GH4E69: each calls row and
++    // column passes inside its own body, which leave their results in r14-r31). The translation
++    // makes a function of such an entry; as a function under the EABI it would start from other
++    // values in r14-r31 and hand nothing back but r3 and r4.
++    for (const FunctionSymbol& f : all) {
++        if (!f.size || !image.in_text(f.address) || save_entries.count(f.address)) continue;
++        const std::uint32_t end = f.address + f.size;
++        for (std::uint32_t at = f.address; at < end; at += 4) {
++            const Insn i{image.read32(at)};
++            const Op op = decode(i);
++            if (op != Op::b && op != Op::bc) continue;
++            const std::uint32_t target = branch_target(op, i, at);
++            const bool outside = target < f.address || target >= end;
++            if (!(i.lk() || outside) || (i.lk() && target == at + 4)) continue;
++            if (ends.count(target) || save_entries.count(target) || !image.in_text(target) || !containing(target)) continue;
++            if (open.insert(target).second) out.exact_notes.push_back({f.address, 0, at, target, 0});
++            exact.insert(target);
++            exact.insert(f.address);
++        }
++    }
++    // The same routines where the function discovery cut one in pieces: a function that reads or
++    // changes r14-r31 without saving them (but the registers that hold globals), or writes
++    // f14-f31 without saving them, called or jumped to from another function. GH4E69's video
++    // decoder is one: a transform in paired singles whose head calls a kernel placed in the
++    // middle of it and jumps over it to the rest, with the terms in f8-f15 all the way.
++    for (const FunctionSymbol& f : all) {
++        if (!f.size || !image.in_text(f.address) || save_entries.count(f.address)) continue;
++        const std::uint32_t end = f.address + f.size;
++        for (std::uint32_t at = f.address; at < end; at += 4) {
++            const Insn i{image.read32(at)};
++            const Op op = decode(i);
++            if (op != Op::b && op != Op::bc) continue;
++            const std::uint32_t target = branch_target(op, i, at);
++            if (target >= f.address && target < end) continue;
++            if (save_entries.count(target)) continue;
++            const auto piece = loose.find(target);
++            const auto piece_f = loose_f.find(target);
++            const std::uint32_t gprs = piece == loose.end() ? 0 : piece->second & ~out.shared_gpr;
++            if (!gprs && piece_f == loose_f.end()) continue;
++            if (open.insert(target).second)
++                out.exact_notes.push_back({f.address, 1, at, target,
++                                           static_cast<unsigned>(gprs ? __builtin_ctz(gprs) : 32 + __builtin_ctz(piece_f->second))});
++            exact.insert(target);
++            exact.insert(f.address);
++        }
++    }
++    // The translation runs such an entry to the end of the function it is in; a jump from there
++    // back to before the entry leaves it, into an entry of the same kind.
++    for (std::vector<std::uint32_t> work(open.begin(), open.end()); !work.empty();) {
++        const std::uint32_t entry = work.back(), start = containing(entry);
++        work.pop_back();
++        for (std::uint32_t at = entry; at < ends[start]; at += 4) {
++            const Insn i{image.read32(at)};
++            const Op op = decode(i);
++            if (i.lk() || (op != Op::b && op != Op::bc)) continue;
++            const std::uint32_t target = branch_target(op, i, at);
++            if (target <= start || target >= entry || !open.insert(target).second) continue;
++            out.exact_notes.push_back({start, 0, at, target, 0});
++            exact.insert(target);
++            work.push_back(target);
++        }
++    }
++
++    // Values handed back in r0 or r5-r12, or in f0 or f3-f13. A compiler never reads one of them after a call before
++    // writing it: the EABI lets the callee lose them. Assembly written by hand does (the SDK's
++    // debugger and memory routines), and a translation that keeps across a call only what the
++    // EABI keeps runs it wrong. Read in a straight line: what a label or a jump leads to may
++    // come from elsewhere and says nothing. One compiler moves halves of a 64-bit value it never
++    // set (mr r10,r9 after a call, where it turns an integer into a double), which reads the same
++    // way. So a plain move does not count, and the call must be to a function without a stack
++    // frame that itself writes the register (and calls nothing).
++    constexpr std::uint32_t kLost = 0x1FE1u;     // r0, r5-r12
++    constexpr std::uint32_t kLostF = 0x3FF9u;    // f0, f3-f13
++    struct Leaf { bool known = false; std::uint32_t writes = 0, f_writes = 0; };   // a function without a frame that calls nothing
++    auto leaf = [&](std::uint32_t start) {
++        Leaf out;
++        for (std::uint32_t at = start; at < ends[start]; at += 4) {
++            const Insn i{image.read32(at)};
++            const Op op = decode(i);
++            if ((op == Op::stwu && i.ra() == 1) || ((op == Op::b || op == Op::bc || op == Op::bclr || op == Op::bcctr) && i.lk())) return out;
++            if (op == Op::b || op == Op::bc) {
++                const std::uint32_t target = branch_target(op, i, at);
++                if (target < start || target >= ends[start]) return out;
++            }
++            if (op == Op::bcctr) return out;
++            std::uint32_t uses = 0, defs = 0, f_uses = 0, f_defs = 0;
++            gpr_effects(op, i, uses, defs);
++            fpr_effects(i, f_uses, f_defs);
++            out.writes |= defs;
++            out.f_writes |= f_defs;
++        }
++        out.known = true;
++        return out;
++    };
++    std::set<std::uint32_t> callees;
++    for (const FunctionSymbol& f : all) {
++        if (!f.size || !image.in_text(f.address) || helpers.count(f.address)) continue;
++        const std::uint32_t end = f.address + f.size;
++        std::set<std::uint32_t> labels;
++        for (std::uint32_t at = f.address; at < end; at += 4) {
++            const Insn i{image.read32(at)};
++            const Op op = decode(i);
++            if (i.lk() || (op != Op::b && op != Op::bc)) continue;
++            const std::uint32_t target = branch_target(op, i, at);
++            if (target >= f.address && target < end) labels.insert(target);
++        }
++        std::uint32_t lost = 0, lost_f = 0, callee = 0, call = 0;
++        for (std::uint32_t at = f.address; at < end; at += 4) {
++            if (labels.count(at)) lost = lost_f = 0;
++            const Insn i{image.read32(at)};
++            const Op op = decode(i);
++            std::uint32_t uses = 0, defs = 0, f_uses = 0, f_defs = 0;
++            gpr_effects(op, i, uses, defs);
++            fpr_effects(i, f_uses, f_defs);
++            if (op == Op::or_ && i.rs() == i.rb()) uses = 0;   // mr: a copy, of a value never set for all it shows
++            if ((uses & lost) || (f_uses & lost_f)) {
++                if (exact.insert(f.address).second)
++                    out.exact_notes.push_back({f.address, at, call, callee,
++                                               static_cast<unsigned>((uses & lost) ? __builtin_ctz(uses & lost) : 32 + __builtin_ctz(f_uses & lost_f))});
++                callees.insert(callee);
++            }
++            lost &= ~defs;
++            lost_f &= ~f_defs;
++            if (op == Op::b || op == Op::bc) {
++                if (i.lk()) {
++                    const std::uint32_t target = branch_target(op, i, at);
++                    if (target == at + 4 || save_entries.count(target)) continue;   // reads the PC; keeps the registers
++                    const Leaf called = ends.count(target) ? leaf(target) : Leaf{};
++                    callee = called.known ? target : 0;
++                    lost = called.writes & kLost;
++                    lost_f = called.f_writes & kLostF;
++                    call = at;
++                } else if (op == Op::b || always(i)) {
++                    lost = lost_f = 0;
++                }
++            } else if (op == Op::bclr || op == Op::bcctr) {
++                if (i.lk() || always(i)) lost = lost_f = 0;   // through a register: the callee is not known
++            }
++        }
++    }
++    // What such a function calls hands the registers back, and so does what that jumps to.
++    std::vector<std::uint32_t> queue(callees.begin(), callees.end());
++    while (!queue.empty()) {
++        const std::uint32_t start = queue.back();
++        queue.pop_back();
++        exact.insert(start);
++        for (std::uint32_t at = start; at < ends[start]; at += 4) {
++            const Insn i{image.read32(at)};
++            if (decode(i) != Op::b || i.lk()) continue;
++            const std::uint32_t target = branch_target(Op::b, i, at);
++            if ((target < start || target >= ends[start]) && ends.count(target) && !exact.count(target)) queue.push_back(target);
++        }
++    }
++    out.exact.assign(exact.begin(), exact.end());
++    out.open.assign(open.begin(), open.end());
++    return out;
++}
++
++} // namespace gcr
+--- /dev/null
++++ b/recompiler/analysis.hpp
+@@ -0,0 +1,96 @@
++// What a game needs beyond what the discovery finds, worked out from its executable alone, so
++// that a disc nobody has prepared translates like one with a configuration written by hand:
++//
++//   - Code the discovery leaves out. Between the functions found lie stretches that nothing
++//     reaches in the executable itself (they are called through pointers set up at run time)
++//     or that the discovery rejected (a compiled assert, the illegal word 0x00000001, makes it
++//     drop the whole function). Each stretch that reads as code from its first word to a
++//     return becomes a function.
++//   - Registers the game keeps global values in. The EABI has a function save r14-r31 before
++//     using them, and the translation relies on that: such a register stays in a host register
++//     across calls. A game built with one of them reserved (GH4E69 keeps a pointer in r14) reads
++//     it without ever saving it, in many functions. Those registers are found by that use and
++//     then travel through the context like r2 and r13 (Program::shared_gpr).
++#pragma once
++
++#include "image.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <vector>
++
++namespace gcr {
++
++struct RegisterUse {
++    unsigned readers = 0;   // functions that read the register before writing or saving it
++    unsigned writers = 0;   // functions that write it without having saved it (not a restore)
++    unsigned savers = 0;    // functions that save it in their frame, as the EABI asks
++    std::uint32_t first_writer = 0;
++};
++
++struct Analysis {
++    std::vector<FunctionSymbol> functions;   // code the discovery left out, sorted by address
++    std::uint32_t shared_gpr = 0;            // bit N: rN holds a global value
++    std::array<RegisterUse, 32> registers{}; // the evidence, r14-r31
++    // Assembly written by hand, outside the EABI; to be translated exactly (every register goes
++    // through the context at calls and returns). Sorted. Two kinds:
++    // - a routine and its subroutines: code inside a function that a `bl` or a branch from another
++    //   function enters, and functions that use r14-r31 or write f14-f31 without saving them. They share every
++    //   register, the ones a callee preserves included, so those entries are also in `open`;
++    // - functions that read r0, r5-r12, f0 or f3-f13 after calling a leaf without a frame that
++    //   writes that register: it hands results back there. The leaf is exact too.
++    std::vector<std::uint32_t> exact;
++    // Entries whose callers reload every register after the call (Program::open). Sorted.
++    std::vector<std::uint32_t> open;
++    // The evidence: the function, the instruction that reads register `reg`, the call before it
++    // and that call's target. `at` 0: the branch at `call` enters the middle of a function at
++    // `target`; `at` 1: it enters a function that uses `reg` without saving it. `reg` 32 and up: f0-f31.
++    struct ExactNote { std::uint32_t function, at, call, target; unsigned reg; };
++    std::vector<ExactNote> exact_notes;
++};
++
++// `functions` are the discovery's, in any order.
++Analysis analyze(const Image& image, const std::vector<FunctionSymbol>& functions);
++
++// The extent of the function that starts at `start`, read through `word` (which returns false
++// outside the code): up to the return, or the branch away, that no earlier branch of the
++// function jumps past. 0 if the words stop reading as code before that, or `limit` is reached.
++// `word` reads guest memory at run time (a call to a function the translation lacks) as well as
++// the executable.
++template <typename Read> std::uint32_t function_extent(std::uint32_t start, std::uint32_t limit, Read&& word);
++
++} // namespace gcr
++
++#include "ppc.hpp"
++
++namespace gcr {
++
++template <typename Read> std::uint32_t function_extent(std::uint32_t start, std::uint32_t limit, Read&& word) {
++    std::uint32_t reach = start;   // the farthest address a branch of the function goes to
++    for (std::uint32_t at = start; at < limit; at += 4) {
++        std::uint32_t w = 0;
++        if (!word(at, w)) return 0;
++        const Insn i{w};
++        const Op op = w == 1 ? Op::twi : decode(i);   // the compiled assert counts as code
++        if (op == Op::invalid) return 0;
++        bool ends = false;
++        if (op == Op::bc && !i.lk()) {
++            const std::uint32_t target = (i.aa() ? 0 : at) + static_cast<std::uint32_t>(i.bd());
++            if (target < start || target >= limit) return 0;   // a piece of another function
++            reach = std::max(reach, target);
++        } else if (op == Op::b && !i.lk()) {
++            const std::uint32_t target = (i.aa() ? 0 : at) + static_cast<std::uint32_t>(i.li());
++            if (target > at && target < limit && target - start < 0x8000) reach = std::max(reach, target);
++            else ends = true;   // a tail call, or a loop's closing branch
++        } else if (op == Op::bclr || op == Op::bcctr) {
++            ends = (i.bo() & 0x14) == 0x14 && !i.lk();   // blr, bctr
++        } else if (op == Op::rfi) {
++            ends = true;
++        }
++        if (ends && at >= reach) return at + 4 - start;
++    }
++    return 0;
++}
++
++} // namespace gcr
+--- /dev/null
++++ b/tests/analysis_run.cpp
+@@ -0,0 +1,230 @@
++// The translator's analysis (recompiler/analysis.hpp) on a small DOL: the functions the
++// discovery leaves out (one that holds a compiled assert, a leaf with no frame, and one whose
++// first return is jumped past), a stretch of data that is not taken for code, and a register
++// that many functions read without saving it, beside one that every function saves. Then a second
++// DOL with assembly written by hand among compiled functions: a routine cut in two that hands a
++// value on in f14, a subroutine in the middle of a function, a leaf that returns in r5, and the
++// compiled code that must not be taken for any of them.
++#include "analysis.hpp"
++#include "discover.hpp"
++#include "ppc_tests.hpp"
++
++#include <cstdio>
++#include <string>
++#include <vector>
++
++using namespace ppct;
++
++namespace {
++
++constexpr W kText = 0x80003100u;
++
++void put32(std::vector<std::uint8_t>& v, std::size_t at, W x) {
++    v[at] = x >> 24; v[at + 1] = x >> 16; v[at + 2] = x >> 8; v[at + 3] = x;
++}
++
++int failures = 0;
++void expect(bool ok, const char* what) {
++    if (!ok) {
++        std::printf("FAIL %s\n", what);
++        ++failures;
++    }
++}
++
++} // namespace
++
++int main() {
++    std::vector<W> code;
++    auto here = [&] { return kText + static_cast<W>(code.size() * 4); };
++    auto call = [&](W target) { code.push_back(b(static_cast<std::int32_t>(target - here()), 1)); };
++
++    // The entry: calls the twenty readers of r14 and the user of r31, which come right after it.
++    const std::size_t readers = 20;
++    const W entry = here();
++    const W first_reader = entry + static_cast<W>((4 + readers + 1 + 4) * 4);
++    code.push_back(d(37, 1, 1, -16));   // stwu r1, -16(r1)
++    code.push_back(mflr(0));
++    code.push_back(stw(0, 1, 20));
++    code.push_back(addi(14, 13, 0x100));   // the global: r14 written, never saved
++    for (std::size_t n = 0; n < readers; ++n) call(first_reader + static_cast<W>(n * 8));
++    const W saver = first_reader + static_cast<W>(readers * 8);
++    call(saver);
++    code.push_back(lwz(0, 1, 20));
++    code.push_back(mtlr(0));
++    code.push_back(addi(1, 1, 16));
++    code.push_back(blr);
++    expect(here() == first_reader, "layout of the readers");
++    for (std::size_t n = 0; n < readers; ++n) {
++        code.push_back(lwz(3, 14, static_cast<std::int32_t>(n * 4)));   // reads r14 as it finds it
++        code.push_back(blr);
++    }
++    // A function that keeps to the EABI: saves r31 before using it.
++    expect(here() == saver, "layout of the saver");
++    code.push_back(d(37, 1, 1, -16));
++    code.push_back(stw(31, 1, 12));
++    code.push_back(addi(31, 3, 1));
++    code.push_back(addi(3, 31, 0));
++    code.push_back(lwz(31, 1, 12));
++    code.push_back(addi(1, 1, 16));
++    code.push_back(blr);
++
++    // Nothing reaches what follows. A function with a compiled assert in it:
++    const W asserted = here();
++    code.push_back(d(37, 1, 1, -16));
++    code.push_back(cmpwi(0, 3, 0));
++    code.push_back(bc(4, 2, 8));       // bne +8, over the assert
++    code.push_back(1);                 // the assert: an illegal word
++    code.push_back(addi(1, 1, 16));
++    code.push_back(blr);
++    // A leaf with no frame:
++    const W leaf = here();
++    code.push_back(li(3, 7));
++    code.push_back(blr);
++    // A function whose first return is jumped past:
++    const W two_exits = here();
++    code.push_back(cmpwi(0, 3, 0));
++    code.push_back(bc(12, 2, 12));     // beq to the second half
++    code.push_back(li(3, 1));
++    code.push_back(blr);
++    code.push_back(li(3, 2));
++    code.push_back(blr);
++    const W after = here();
++    // Padding, then words that are not code: left alone.
++    code.push_back(0);
++    code.push_back(0);
++    const W data = here();
++    code.push_back(0xFFFFFFFFu);
++    code.push_back(0x12345678u);
++
++    std::vector<std::uint8_t> dol(0x100 + code.size() * 4, 0);
++    put32(dol, 0x00, 0x100);
++    put32(dol, 0x48, kText);
++    put32(dol, 0x90, static_cast<W>(code.size() * 4));
++    put32(dol, 0xE0, entry);
++    for (std::size_t i = 0; i < code.size(); ++i) put32(dol, 0x100 + i * 4, code[i]);
++
++    gcr::Image image;
++    std::string error;
++    if (!image.load_dol_bytes(dol, error)) {
++        std::printf("FAIL load: %s\n", error.c_str());
++        return 1;
++    }
++    const std::vector<gcr::FunctionSymbol> found = gcr::discovered_symbols(gcr::discover_functions(image));
++    for (const gcr::FunctionSymbol& f : found)
++        expect(f.address + f.size <= asserted || f.address >= after, "the discovery was expected to leave the unreached functions out");
++
++    const gcr::Analysis a = gcr::analyze(image, found);
++    auto has = [&](W address, W size) {
++        for (const gcr::FunctionSymbol& f : a.functions)
++            if (f.address == address && f.size == size) return true;
++        return false;
++    };
++    expect(has(asserted, leaf - asserted), "the function with a compiled assert");
++    expect(has(leaf, two_exits - leaf), "the leaf without a frame");
++    expect(has(two_exits, after - two_exits), "the function whose first return is jumped past");
++    for (const gcr::FunctionSymbol& f : a.functions) expect(f.address + f.size <= data, "data taken for a function");
++    expect(a.shared_gpr == 1u << 14, "r14, read by twenty functions that never save it, is the one global");
++    expect(a.registers[14].readers >= readers && a.registers[31].savers == 1 && a.registers[31].readers == 0,
++           "the count of readers and savers");
++
++    // The same reading at run time (the frontend's learning), through a reader of memory.
++    auto word = [&](std::uint32_t at, std::uint32_t& w) {
++        if (at < kText || at >= kText + code.size() * 4) return false;
++        w = code[(at - kText) / 4];
++        return true;
++    };
++    expect(gcr::function_extent(two_exits, after + 16, word) == after - two_exits, "function_extent over two exits");
++    expect(gcr::function_extent(data, data + 8, word) == 0, "function_extent on data");
++
++    // Assembly written by hand.
++    {
++        std::vector<W> c;
++        std::vector<gcr::FunctionSymbol> symbols;
++        auto at = [&] { return kText + static_cast<W>(c.size() * 4); };
++        auto function = [&](W start) { symbols.push_back({start, at() - start, ""}); };
++        auto frame = [&] { c.push_back(d(37, 1, 1, -16)); c.push_back(mflr(0)); c.push_back(stw(0, 1, 20)); };
++        auto leave = [&] { c.push_back(lwz(0, 1, 20)); c.push_back(mtlr(0)); c.push_back(addi(1, 1, 16)); c.push_back(blr); };
++        auto bl = [&](W target) { c.push_back(b(static_cast<std::int32_t>(target - at()), 1)); };
++
++        const W kernel = at();               // writes f14 and f15, which it never saved: its caller's
++        c.push_back(ps(14, 1, 2, 0, 21));    // ps_add f14, f1, f2
++        c.push_back(ps(15, 1, 2, 0, 20));    // ps_sub f15, f1, f2
++        c.push_back(blr);
++        function(kernel);
++        const W head = at();
++        frame(); bl(kernel); leave();
++        function(head);
++        const W whole = at();                // a function with a subroutine in the middle of it
++        c.push_back(li(3, 1));
++        const W middle = at();
++        c.push_back(addi(3, 3, 1));
++        c.push_back(blr);
++        function(whole);
++        const W enters = at();
++        frame(); bl(middle); leave();
++        function(enters);
++        const W hands_back = at();           // a leaf that returns in r5
++        c.push_back(li(5, 9));
++        c.push_back(blr);
++        function(hands_back);
++        const W reads = at();
++        frame(); bl(hands_back); c.push_back(xo(3, 5, 3, 266)); leave();   // add r3, r5, r3
++        function(reads);
++        // Compiled code. A leaf that returns in r3, and its caller, which saves the f31 it uses:
++        const W plain_leaf = at();
++        c.push_back(li(3, 7));
++        c.push_back(blr);
++        function(plain_leaf);
++        const W compiled = at();
++        frame();
++        c.push_back(stfd(31, 1, 8));
++        c.push_back(fx(31, 0, 1, 72));       // fmr f31, f1
++        bl(plain_leaf);
++        c.push_back(addi(3, 3, 1));
++        c.push_back(lfd(31, 1, 8));
++        leave();
++        function(compiled);
++        // One compiler moves a half of a 64-bit value it never set, after a call to a function with a frame:
++        const W framed = at();
++        frame(); leave();
++        function(framed);
++        const W moves = at();
++        frame(); bl(framed); c.push_back(x(9, 10, 9, 444)); leave();   // mr r10, r9
++        function(moves);
++        const W entry2 = at();
++        frame(); bl(head); bl(enters); bl(reads); bl(compiled); bl(moves); leave();
++        function(entry2);
++
++        std::vector<std::uint8_t> dol2(0x100 + c.size() * 4, 0);
++        put32(dol2, 0x00, 0x100);
++        put32(dol2, 0x48, kText);
++        put32(dol2, 0x90, static_cast<W>(c.size() * 4));
++        put32(dol2, 0xE0, entry2);
++        for (std::size_t i = 0; i < c.size(); ++i) put32(dol2, 0x100 + i * 4, c[i]);
++        gcr::Image image2;
++        if (!image2.load_dol_bytes(dol2, error)) {
++            std::printf("FAIL load of the second DOL: %s\n", error.c_str());
++            return 1;
++        }
++        const gcr::Analysis h = gcr::analyze(image2, symbols);
++        const std::vector<W> exact = {kernel, head, middle, enters, hands_back, reads};
++        const std::vector<W> open = {kernel, middle};
++        expect(h.exact == exact, "the functions to translate exactly: the routine and its kernel, the subroutine and what enters it, the leaf and its reader");
++        expect(h.open == open, "the entries whose callers reload every register: the kernel and the subroutine");
++        expect(h.shared_gpr == 0 && h.functions.empty(), "nothing else found in the second DOL");
++        if (h.exact != exact || h.open != open) {
++            for (W e : h.exact) std::printf("  exact: %08X\n", e);
++            for (W e : h.open) std::printf("  open: %08X\n", e);
++        }
++    }
++
++    if (failures) {
++        for (const gcr::FunctionSymbol& f : a.functions) std::printf("  analysis: %08X +%X\n", f.address, f.size);
++        for (unsigned r = 14; r < 32; ++r)
++            if (a.registers[r].readers || a.registers[r].savers)
++                std::printf("  r%u: readers %u writers %u savers %u\n", r, a.registers[r].readers, a.registers[r].writers, a.registers[r].savers);
++        return 1;
++    }
++    std::printf("analysis: ok (%zu functions recovered)\n", a.functions.size());
++    return 0;
++}

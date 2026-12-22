@@ -38,8 +38,11 @@ outras fases:
 2. Jogue as áreas que faltam. O jogo grava as texturas novas em
    textures.dump, na mesma pasta. Texturas que já estão no pacote não são
    gravadas de novo. O arquivo cresce uns 60 KB por textura.
-3. Traga o textures.dump para o Mac e refaça o pacote com
-   tools/hd-textures (docs/LABORATORIO.md, "Texturas em alta resolução").
+3. No Mac, abra o jogo no aplicativo GC Recomp NX e, no passo "Texturas
+   ampliadas", use "Buscar gravação no Switch" (DBI em "Run MTP responder")
+   ou "Trazer arquivo..." com o textures.dump; depois "Ampliar e montar o
+   pacote", gere a pasta de novo e envie. Pela linha de comando, a ferramenta
+   é tools/hd-textures (docs/LABORATORIO.md, "Texturas em alta resolução").
 4. Volte texture_dump para 0: a gravação custa tempo de cartão durante o jogo.
 
 O log.txt registra o que aconteceu, em linhas que começam com "hd textures:".

@@ -1,0 +1,178 @@
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -1117,6 +1117,7 @@
+         }
+         poll_quit();
+         pads.update();
++        gx_retrace();
+         if (game.retrace) game.retrace(field);
+         gx_flush();
+         if (!capture.empty() && field % capture_every == 0) {
+@@ -1243,6 +1244,10 @@
+                     (sync.snapshot_tokens - last_sync.snapshot_tokens) / f, (sync.forced_tokens - last_sync.forced_tokens) / f,
+                     (sync.late_tokens - last_sync.late_tokens) / f,
+                     (sync.snapshot_peeks - last_sync.snapshot_peeks) / f, (sync.waited_peeks - last_sync.waited_peeks) / f);
++            if (sync.retrace_waits != last_sync.retrace_waits || sync.stale_lists != last_sync.stale_lists)
++                log("gp: %llu fields waited for the GX thread, %llu rewritten display lists left out\n",
++                    static_cast<unsigned long long>(sync.retrace_waits - last_sync.retrace_waits),
++                    static_cast<unsigned long long>(sync.stale_lists - last_sync.stale_lists));
+             last_sync = sync;
+             stats = {now, cpu, gx_now, s.display_copies, s.drawn_frames, field, process, idle, gl, r, ram_tracking_faults(), stats.start, stats.captures};
+         }
+--- a/runtime/include/gcrt/gx.hpp
++++ b/runtime/include/gcrt/gx.hpp
+@@ -46,6 +46,9 @@
+ // later (late).
+ struct GxSyncStats {
+     std::uint64_t snapshot_tokens = 0, snapshot_peeks = 0, waited_peeks = 0, late_tokens = 0, forced_tokens = 0;
++    // Fields that waited for the GX thread (gx_retrace), and display lists left out because the
++    // game had written over them (a multi-buffered game only).
++    std::uint64_t retrace_waits = 0, stale_lists = 0;
+ };
+ const GxSyncStats& gx_sync_stats();
+ 
+@@ -59,6 +62,13 @@
+ // Pushes and waits until the backend has consumed everything.
+ void gx_drain();
+ bool gx_busy();   // the GX thread has queued or running work
++// The game points the GP at FIFOs of its own, apart from the CPU's (see gx.cpp).
++bool gx_multi_buffered();
++// Game thread, as each field begins: holds a multi-buffered game back while the GX thread has
++// been busy for the whole of the last field.
++void gx_retrace();
++// The GX thread left out a display list whose bytes no longer were a list.
++void gx_note_stale_list();
+ // Runs a task on the backend's thread after the commands so far, without waiting.
+ void gx_post(std::function<void()> task);
+ // Runs a task on the backend's thread after the commands so far and waits for it.
+--- a/runtime/src/gx.cpp
++++ b/runtime/src/gx.cpp
+@@ -61,6 +61,8 @@
+ std::atomic<std::uint32_t> gp_read{0};
+ std::atomic<unsigned> gp_epoch{0};
+ std::uint32_t pending_end = 0;
++// The game has pointed the GP at a FIFO of its own (CommandProcessor::read_unlinked).
++std::atomic<bool> multi_buffered{false};
+ 
+ // The GX thread: runs the backend on queued FIFO bytes and tasks, in order.
+ struct Worker {
+@@ -80,6 +82,9 @@
+     // Wakeups are system calls on Horizon whether or not a thread waits, and the guest posts
+     // hundreds of bursts a frame: each side notifies only a thread that is waiting.
+     bool idle = false;
++    // How often the thread ran out of work: unchanged between two retraces with work queued
++    // at both, it has been busy for a whole field (gx_retrace).
++    std::atomic<std::uint64_t> idles{0};
+     unsigned waiters = 0;
+     std::thread thread;
+     std::thread::id id;
+@@ -95,6 +100,7 @@
+                     std::unique_lock<std::mutex> lock(mutex);
+                     while (items.empty()) {
+                         idle = true;
++                        idles.fetch_add(1, std::memory_order_relaxed);
+                         work.wait(lock);
+                     }
+                     idle = false;
+@@ -274,6 +280,39 @@
+         }
+         note_breakpoint();
+     }
++    // The GP reading a FIFO the CPU is not writing: GXSetGPFifo on another FIFO than the CPU's,
++    // the multi-buffered arrangement in which a game fills one FIFO while the GP draws an
++    // earlier one (read enabled, link off). The commands are in guest memory between the read
++    // and write pointers the game set; they go to the backend as the console's GP would read
++    // them, up to the write pointer or an enabled breakpoint. Without this such a game's frames
++    // reach the screen only when it gives up waiting for the GP (GH4E69: a frame every 44
++    // fields). GCRT_GP_UNLINKED=0 leaves such a FIFO unread, for A/B checks;
++    // GCRT_GP_UNLINKED_LOG=1 logs each read.
++    bool reads_unlinked() const { return (regs[1] & 0x11) == 0x01; }
++    void read_unlinked() {
++        static const char* const option = std::getenv("GCRT_GP_UNLINKED");
++        // Bursts held behind a breakpoint belong to the linked FIFO's own bookkeeping.
++        if (!reads_unlinked() || !held.empty() || (option && option[0] == '0')) return;
++        const std::uint32_t write = pair(0x34) & kPtrMask;
++        const std::uint32_t base = pair(0x20) & kPtrMask, end = pair(0x24) & kPtrMask;
++        const std::uint32_t size = end > base ? end + 32 - base : 0;
++        std::uint32_t fed = 0;
++        while ((pair(0x38) & kPtrMask) != write && !stops() && fed < size) {
++            const std::uint32_t at = pair(0x38) & kPtrMask;
++            if (!phys_ok(at, 32)) break;
++            feed(phys(at), after_read());
++            fed += 32;
++        }
++        const std::uint32_t read = pair(0x38) & kPtrMask;
++        set_pair(0x30, write >= read ? write - read : write + size - read);
++        if (fed) {
++            static const bool logs = std::getenv("GCRT_GP_UNLINKED_LOG") != nullptr;
++            if (logs) log("gp: read %u bytes of FIFO %08x-%08x up to %08x\n", fed, base, end, read);
++            multi_buffered.store(true, std::memory_order_relaxed);
++            gx_flush();
++        }
++        note_breakpoint();
++    }
+     void write16(std::uint32_t o, std::uint32_t v) override {
+         if (o >= 0x80) return;
+         static const bool cp_log = std::getenv("GCRT_CP_LOG") != nullptr;
+@@ -287,6 +326,9 @@
+             held.clear();
+         }
+         if (o == 0x02 || o == 0x3C || o == 0x3E || o == 0x38 || o == 0x3A) update_breakpoint();
++        // At the control register (GXSetGPFifo sets the pointers with reading disabled, then
++        // enables it) and when the breakpoint moves.
++        if (o == 0x02 || o == 0x3C || o == 0x3E) read_unlinked();
+     }
+     std::uint32_t irq() override { return at_breakpoint && (regs[1] & 0x20) ? PI_CP : 0; }
+ };
+@@ -644,4 +686,29 @@
+ 
+ const GxSyncStats& gx_sync_stats() { return sync_stats; }
+ 
++bool gx_multi_buffered() { return multi_buffered.load(std::memory_order_relaxed); }
++void gx_note_stale_list() { ++sync_stats.stale_lists; }
++
++// A multi-buffered game draws what is in its buffers by reference (commands call spans of them
++// as display lists) and writes over a buffer once the GP has drawn it; it finds that out from
++// the GP's tokens, but gives up waiting after a number of fields, which the console's GP never
++// takes. Here the GX thread can: behind a long task of the renderer's (a scene's textures, a
++// shader), it falls fields behind; GH4E69 then wrote over lists that thread had yet to read,
++// and one cut short stopped the run as a loading screen began. So for such a game a field
++// does not begin while the GX thread has been busy for the whole of the last one: the game's
++// clock waits for its GP, as it would never have to on the console. Other games are not touched.
++// GCRT_GX_RETRACE_WAIT=0 leaves the wait out, for A/B checks.
++void gx_retrace() {
++    if (!worker || !gx_multi_buffered()) return;
++    static const char* const option = std::getenv("GCRT_GX_RETRACE_WAIT");
++    static std::uint64_t idles_before = ~0ull;
++    const std::uint64_t idles = worker->idles.load(std::memory_order_relaxed);
++    const bool behind = idles == idles_before && gx_busy();
++    idles_before = idles;
++    if (!behind || (option && option[0] == '0')) return;
++    ++sync_stats.retrace_waits;
++    gx_drain();
++    idles_before = worker->idles.load(std::memory_order_relaxed);
++}
++
+ } // namespace gcrt
+--- a/runtime/src/gx_starlet.cpp
++++ b/runtime/src/gx_starlet.cpp
+@@ -250,6 +250,19 @@
+             return;
+         }
+         sg::Status s = decoder->feed({bytes, size});
++        // A multi-buffered game that gave up waiting for its GP (gx_retrace) may have written
++        // over a list this thread had yet to read. The call is left out and the stream goes on
++        // behind it, as the console's GP goes on after a list: a frame may show something
++        // wrong, and the game runs on. Any other failure, and any in another game, stops the run.
++        while (!s && s.resume && s.resume <= size && gx_multi_buffered()) {
++            gx_note_stale_list();
++            static unsigned logged = 0;
++            if (logged++ < 5) log("gx: left out a display list the game had written over (%s)\n", s.message.c_str());
++            bytes += s.resume;
++            size -= s.resume;
++            decoder->recover();
++            s = decoder->feed({bytes, size});
++        }
+         if (!s) {
+             if (const char* dump = std::getenv("GCRT_GX_DUMP")) {
+                 if (FILE* f = std::fopen(dump, "wb")) {

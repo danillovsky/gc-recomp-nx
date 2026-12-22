@@ -132,6 +132,8 @@ No cartão, as mesmas opções ficam no `settings.ini`: `hd_textures = 0` ignora
 
 Vale para todos os ports: o renderizador desenha o EFB maior do que o do console e escolhe a escala enquanto o jogo roda. É o que dá ganho visível de nitidez; as texturas ampliadas passam a aparecer em mais lugares porque o jogo pede níveis maiores.
 
+- [gekko-gp-fifo.patch](../tools/patches/gekko-gp-fifo.patch), [gekko-wide-aspect.patch](../tools/patches/gekko-wide-aspect.patch) e [gekko-ia8-intensity-copy.patch](../tools/patches/gekko-ia8-intensity-copy.patch) vêm depois deste, nessa ordem (seção "Aplicativo de Mac").
+- [gekko-auto-analysis.patch](../tools/patches/gekko-auto-analysis.patch) é o último: a análise automática do runner genérico (seção "Aplicativo de Mac: GC Recomp NX").
 - [gekko-render-scale.patch](../tools/patches/gekko-render-scale.patch): aplicado depois do `gekko-hd-textures.patch`: `git -C .tools/gekko-experiment apply ../../tools/patches/gekko-render-scale.patch`. Mexe em `renderer.cpp`, `direct.cpp`, `raster.hpp`, nos limites do renderizador e no frontend, e traz `render_scale.hpp`/`.cpp` com as configurações e o controlador.
 - `ports/common/switch/IMAGEM.txt`: o guia que vai no pacote do cartão.
 
@@ -173,6 +175,92 @@ Uma cena limitada pela CPU não perde resolução: descer não encurta os quadro
 - Menus e textos em 2D continuam esticados no 16:9; só ganham bordas mais limpas.
 
 **Testes.** `starlet_gx_render_scale` cobre a escala, a leitura das configurações e o controlador contra uma máquina simulada (limitada pela tela, pela GPU e pela CPU). `starlet_gx_gles_renderer` ganhou `above_console_size`, com o GL simulado. Esse segundo só compila com `-DSTARLET_GLES_INCLUDE_DIR=.tools/khronos/include`, e na árvore com os patches precisa de três funções GL vazias que o simulador não tem (`glFinish`, `glGetFloatv`, `glCompressedTexSubImage2D`).
+
+## Aplicativo de Mac: GC Recomp NX
+
+Um aplicativo que leva da imagem do disco à pasta do cartão do Switch, sem linha de comando e sem as ferramentas instaladas: os runners, o tradutor, a ANGLE e a SDL2 vão dentro dele. Código em [tools/recomp-app](../tools/recomp-app) (SwiftUI); o trabalho é feito por dois programas do runner comum, o [tradutor de linha de comando](../ports/common/translate.cpp) e o [runner genérico](../ports/generic).
+
+**O que o app faz.** Recebe a imagem (`.iso`, `.gcm` ou `.rvz`) ou um `.zip`/`.7z` com ela dentro, arrastado ou escolhido, lê o ID do jogo e escolhe o runner: o port do jogo, se houver (`GAZE69`, `GHSE69`), ou o genérico. Depois:
+
+1. **Recompilar:** traduz o código PowerPC do disco para ARM64, já na forma que o runner do Switch aceita, e mostra quantas funções e quanto código saíram.
+2. **Gerar a pasta do Switch:** grava `<nome> (<ID>)/switch/<pasta>/` com o NRO, a configuração, `controls.ini`, os guias, `cache/<ID>.gcbe` (o código traduzido) e, se pedido, a imagem do disco. Um `textures.hdpack` que esteja na pasta do jogo no Mac vai junto.
+   Com as chaves do console, grava ao lado o NSP (o ícone do menu do Switch), com a capa do jogo.
+3. **Enviar ao Switch:** manda a pasta para `sdmc:/switch/<pasta>/` pelo cabo USB, com o DBI em "Run MTP responder", e pode entregar o NSP ao "SD Card install" do DBI.
+4. **Testar no Mac:** abre o jogo com o runner do Mac, em janela ou tela cheia. Com "Gravar as texturas" marcado, o jogo grava em `textures/mac.dump` cada textura que mostra (as que o pacote já tem não são gravadas de novo).
+5. **Texturas ampliadas (upscale):** monta o `textures.hdpack` do jogo a partir de todas as gravações, com o `hdpack` levado no app (macOS 26 ou mais novo): as mesmas classes e fatores da seção "Texturas ampliadas", mais o `textures.rules` do port, se houver (um `textures.rules` na pasta do jogo no Mac tem precedência). As gravações são a do Mac, a do console ("Buscar gravação no Switch" lê `switch/<pasta>/textures.dump` do cartão pelo MTP, sem escrever nada) e arquivos trazidos à mão. O pacote fica ao lado dos saves, onde o runner do Mac o lê, e entra na pasta do passo 2 na próxima vez que ela for gerada. As ampliações ficam em `textures/cache/`, então montar de novo com mais gravações só amplia o que é novo.
+
+A resolução interna maior e o filtro anisotrópico não são um passo: estão no runtime de todo runner que o app leva, o genérico inclusive.
+
+Saves, cache, capa e configurações de cada jogo no Mac ficam em `~/Library/Application Support/GC Recomp NX/<ID>/`.
+
+**Arquivos compactados.** O app lista o arquivo com o `tar` do macOS (libarchive), que reconhece `.zip` e `.7z` pelo conteúdo e não pela extensão, escolhe a maior imagem de disco de dentro e a extrai para `~/Library/Application Support/GC Recomp NX/Discos/<nome do arquivo>/`. Uma segunda abertura do mesmo arquivo (mesmo caminho, tamanho e data) reaproveita a extração. Cada imagem extraída ocupa o tamanho do disco (1,2 a 1,4 GB nos jogos vistos) e fica lá até ser apagada à mão.
+
+**NSP.** É um *forwarder*: um título instalável que só abre o NRO do cartão. O app o monta com as ferramentas que leva dentro (`elf2nso`, `npdmtool`, `nacptool`, `hacbrewpack`) e um carregador (nx-hbloader) compilado uma vez, no qual grava o caminho do NRO do jogo. Detalhes:
+
+- **Chaves.** O `hacbrewpack` precisa de `header_key` e `key_area_key_application_XX` do console. O app pede o `prod.keys` (procura antes em `~/.switch/prod.keys`, ao lado do app e em `ProdKeys/` ao lado da pasta do app), copia só essas linhas para uma pasta temporária privada e a apaga ao terminar. As chaves não entram no app, na pasta gerada nem no Git.
+- **Capa.** A do port (a que o NRO do jogo já traz) ou, num jogo sem port, uma capa desenhada com o nome e o ID. "Trocar capa…" aceita qualquer imagem, que o app corta em quadrado e grava como JPEG de 256×256 em `<ID>/capa.jpg`.
+- **Título.** Os ports usam o ID de título de sempre (`01005a0e69a00000` e `01005a0e69b00000`), então o NSP do app substitui o instalado. Um jogo sem port recebe `0100` + os oito primeiros dígitos do SHA-1 de `gc-recomp-nx:<ID>` + `0000`.
+
+**Envio ao Switch.** O app usa o mesmo código MTP do Switch Transfer (`tools/switch-transfer/Sources/MTP.swift` e `Store.swift`). Cria `switch/<pasta>` quando falta, substitui arquivos de mesmo nome, não toca em `saves/`, no `settings.ini` nem num `controls.ini` que já esteja no cartão, pula a imagem do disco se já houver uma do mesmo tamanho, e lê de volta os arquivos de até 64 MB para comparar byte a byte (os maiores, pelo tamanho).
+
+**Tradução feita no Mac para o Switch.** O runner do Switch traduz o disco na primeira abertura; o app faz essa tradução antes. `gcnx-translate` monta a mesma chave que o runner confere (o executável, os módulos do disco e os bytes da configuração) e gera a imagem com as verificações de acesso a hardware que o Horizon exige (`--switch`). Conferido: a imagem para o Mac sai idêntica, byte a byte, à que o runner do Mac grava sozinho, e as imagens para o Switch têm o mesmo tamanho das que o console gerou nos dois jogos (18.684.784 bytes no `GHSE69`, 34.014.416 no `GAZE69`). Falta ver no console se ele aceita a imagem; se não aceitar, ele traduz de novo, como antes.
+
+**Runner genérico (`ports/generic`, `gc-nx`).** É o runner comum sem nada de um jogo: aceita qualquer disco e vive no Switch na pasta de onde o NRO foi aberto (o app usa `sdmc:/switch/gcnx-<id>/`). O que um port declara à mão, ele descobre sozinho, nas frentes abaixo. Todas ficam em [gekko-auto-analysis.patch](../tools/patches/gekko-auto-analysis.patch) e só valem para o runner genérico; os ports continuam traduzindo como antes, byte a byte.
+
+- **Funções que a descoberta deixa de fora.** A análise do tradutor (`recompiler/analysis.cpp`) percorre cada trecho de código entre duas funções achadas e o corta em funções: do primeiro opcode até o retorno que nenhum desvio anterior salta. A palavra `0x00000001` (um assert compilado, que faz a descoberta rejeitar a função inteira) conta como código; um trecho que não se lê como código até um retorno fica de fora. Nos três discos ela acha exatamente o que estava escrito à mão: as 7 funções do `gaze69.cfg` (o comando antigo `missing` achava 4), as 5 do `GH4E69` mais uma, e uma no `GHSE69`.
+- **Registradores que guardam valor global.** A EABI manda a função salvar `r14`–`r31` antes de usar, e a tradução conta com isso: esses registradores não passam pelo contexto nas chamadas. Um jogo compilado com um deles reservado lê o registrador sem nunca tê-lo salvo. A análise conta, por registrador, as funções que o leem sem valor próprio e as que o salvam: em todo jogo há duas ou três (código de partida, troca de contexto) e umas vinte para o `r31`, contra milhares que salvam; no `GH4E69` o `r14` tem 38 leitoras contra 88 que salvam. Passa por global o registrador com 16 leitoras ou mais e pelo menos um oitavo das que salvam. Esse registrador então passa pelo contexto em toda chamada e retorno, como o `r2` e o `r13` (`Program::shared_gpr`). Para o `GH4E69` isso substitui a tradução exata: para o Switch, 44,9 MB de código em vez de 58,5 MB (no Mac, 18,4 em vez de 24,7), só 32 KB acima da tradução comum, que não roda o jogo.
+- **Funções que só aparecem com o jogo rodando.** Se o jogo chama um endereço do executável que a tradução não tem, o runner lê a função direto da memória, anota a linha em `cache/learned.cfg` e recomeça com ela traduzida (no Mac, sozinho; no Switch, a mensagem pede para abrir de novo). O arquivo entra na chave do cache, então a abertura seguinte traduz de novo. Se o que foi aprendido não traduzir, o arquivo é apagado e a tradução segue sem ele. `GCRT_LEARN=0` desliga; `GCBE_ANALYSIS_FUNCTIONS=0` (desenvolvimento) tira as funções da análise para exercitar esse caminho.
+- **Altura do quadro.** O renderizador é criado com a altura do EFB antes de o jogo rodar, e nem todo jogo usa 480 linhas (o `GAZE69` usa 448, calculado em tempo de execução: não está nas tabelas de modo de vídeo do executável). O runtime observa as cópias de exibição: 60 seguidas, da linha 0, largura inteira e de outra altura, e o runner anota `efb_height N` em `cache/frame.cfg` e recomeça (no Switch, vale na abertura seguinte). `efb_height = N` no `settings.ini` (ou `GCNX_EFB_HEIGHT`) fixa a altura e desliga a observação.
+- **Cópia de tela não suportada.** Uma cópia do EFB para textura num formato que o renderizador não faz encerrava o jogo. No runner genérico ela é deixada de fora (a textura fica com o que tinha) e o log registra cada tipo uma vez, com os registradores: some um efeito, o jogo continua, e o log diz o que falta implementar.
+- **16:9 pela câmera do jogo, achada sozinha.** Num port, a câmera larga foi achada à mão (seções acima). No runner genérico, [wide_auto.cpp](../ports/common/wide_auto.cpp) a procura com o jogo rodando: quando há uma vista 3D de formato 4:3 na tela, troca por 16/9 todo float 4/3 da memória do jogo, confere se a projeção que o jogo carrega ficou larga sem perder altura, e devolve a 4/3, por metades, tudo o que a câmera não usa. O que sobra é mantido largo; o renderizador deixa de alargar uma projeção que o jogo já desenhou larga (`set_projection_wide_aspect`, em [gekko-wide-aspect.patch](../tools/patches/gekko-wide-aspect.patch)). Serve à câmera que guarda o formato da vista num float e mantém o ângulo vertical; uma câmera de ângulo horizontal fixo (a do `GAZE69`) perderia altura, e aí a busca desiste e o renderizador continua alargando. A busca não tem como saber se o descarte de objetos do jogo segue o mesmo float: isso se confere olhando. `GCNX_WIDE_CAMERA=1` registra a vista a cada 5 s; `=ab` alterna a cada 2 s entre a câmera do jogo e o renderizador. `wide_camera = 0` no `settings.ini` desliga.
+- **Assembly escrito à mão.** A tradução comum trata toda função como código compilado: os registradores que a EABI manda preservar (`r14`–`r31`, `f14`–`f31`) ficam privados de cada função, e de uma chamada só voltam `r3`, `r4`, `f1` e `f2`. Rotinas escritas em assembly não seguem isso, e o resultado é conta errada sem nenhum erro no log: no `GH4E69` eram os vídeos, decodificados em blocos embaralhados. A transformada do decodificador (paired singles) foi cortada em três pela descoberta de funções: a cabeça chama um núcleo posto no meio dela e salta por cima dele para o resto, com os termos em `f8`–`f15` o caminho todo. A análise reconhece três sinais, que código compilado não produz, e marca só essas funções para a tradução exata (`Analysis::exact`):
+  - uma chamada ou um desvio de outra função para o meio de uma função (uma sub-rotina local);
+  - uma função que usa `r14`–`r31` ou escreve em `f14`–`f31` sem salvá-los, chamada ou alcançada por desvio de outra função (pedaços de uma mesma rotina). Ficam de fora os registradores globais, as rotinas de salvar e restaurar registradores e as que carregam um contexto inteiro;
+  - uma função que lê `r0`, `r5`–`r12`, `f0` ou `f3`–`f13` logo depois de uma chamada, antes de escrever neles, quando a função chamada é uma folha sem quadro de pilha que escreve naquele registrador (ela devolve um valor ali). As duas condições existem por causa do GCC, que copia metades nunca escritas de um valor de 64 bits (`mr r10,r9` depois de uma chamada, ao converter inteiro em double): uma cópia simples não conta, e sem as condições 55 das 61 funções marcadas no `GH4E69` eram código compilado comum. Ler depois da chamada um registrador que a folha não toca funciona na tradução comum e não marca nada.
+
+  As entradas dos dois primeiros casos também ficam "abertas" (`Analysis::open`, `Program::open`): quem as chama recarrega todos os registradores na volta. Uma função exata no meio das comuns guarda a sua própria cópia dos registradores preservados depois de uma chamada (as comuns não os devolvem pelo contexto, e as que salvam um contexto inteiro deixam os delas lá), menos depois de chamar uma entrada aberta e depois de uma instrução que o runtime executa. Nos três discos: `GH4E69` 35 funções exatas e 27 abertas em 20.282; `GAZE69` 49 e 25; `GHSE69` 28 e 10. Fora o decodificador de vídeo do `GH4E69`, é quase tudo código de partida e do depurador do SDK. `gcnx-translate analyze DISCO` lista `exact` e `open`, e com `GCNX_WHY=1` o motivo de cada uma; `GCNX_DUMP=ENDEREÇO:N` mostra as instruções. `GCBE_ANALYSIS_EXACT=0` (desenvolvimento) desliga a frente.
+- **Tradução exata.** Continua existindo como último recurso (`--exact`, caixa na janela do app, escolha guardada em `translation.txt`): toda função grava todos os registradores nas chamadas e nos retornos. Nenhum dos três discos precisa dela.
+
+`gcnx-translate analyze DISCO` mostra o que a análise acha sem traduzir, e `translate ... --auto [--learned ARQUIVO]` traduz como o runner genérico (a chave do cache leva uma marca, para uma imagem sem a análise não passar por uma com ela; a marca muda quando a análise muda, porque o código da análise não entra na chave). O app usa `--auto` para todo jogo sem port, mostra o resultado da análise ao abrir o disco e leva o `learned.cfg` do Mac para a pasta do cartão.
+
+**Montar o app.** Depois dos builds do Mac e do Switch (seções acima), mais o runner genérico e o tradutor:
+
+```sh
+.tools/python/bin/cmake -S ports/generic -B build/gc-nx -DCMAKE_BUILD_TYPE=Release -DSTARLET_GLES_INCLUDE_DIR="$PWD/.tools/khronos/include" -DSTARLET_GLES_LIBRARY="$PWD/.tools/angle/libGLESv2.dylib" -DSDL2_INCLUDE_DIR="$PWD/.tools/sdl2/include/SDL2" -DSDL2_LIBRARY="$PWD/.tools/sdl2/lib/libSDL2-2.0.dylib"
+.tools/python/bin/cmake --build build/gc-nx --target gc-nx gcnx-translate --parallel 8
+bash tools/build_switch_port.sh generic
+bash tools/recomp-app/build.sh        # build/recomp-app/GC Recomp NX.app e o LEIA-ME.txt ao lado
+```
+
+O script copia para dentro do app o que já foi compilado; um runner que falte fica de fora e o app avisa ao abrir o jogo dele. As peças do NSP entram se o SDK do Switch, o nx-hbloader e as ferramentas de `.tools/bin` estiverem lá; sem elas o app sai sem essa opção. Do jogo, o app só leva o que os NROs dos ports já trazem (a capa embutida); disco, pacote de texturas e chaves ficam de fora.
+
+**Testar sem a janela.** O executável do app aceita os mesmos passos pela linha de comando:
+
+```sh
+APP="build/recomp-app/GC Recomp NX.app/Contents/MacOS/GCRecompNX"
+"$APP" --info jogo.iso                      # ID, revisão e o runner escolhido
+"$APP" --recompile jogo.iso                 # a tradução para o Switch
+"$APP" --package jogo.iso DESTINO [--no-disc] [--keys prod.keys] [--cover capa.jpg] [--send [--install]]
+"$APP" --play jogo.iso [--record-textures] --seconds 60 --capture DIR
+"$APP" --textures jogo.iso [--import textures.dump]   # monta o textures.hdpack com as gravações do jogo
+"$APP" --snapshot janela.png [jogo.iso]     # a janela desenhada num PNG
+```
+
+Todos aceitam um `.zip` ou `.7z` no lugar da imagem. `GCNX_GENERIC=1` no ambiente dá o runner genérico a qualquer disco.
+
+**Limites.** A análise só vê o executável principal: código que o jogo monta ou carrega por conta própria fora dos módulos REL não é traduzido. A câmera larga automática não serve a um jogo de ângulo horizontal fixo (o `GAZE69`; o port dele tem a câmera feita à mão). O que ainda faltar aparece no registro, e entra à mão no `game.cfg` ou vira um port. Texturas ampliadas continuam a ser feitas com [tools/hd-textures](../tools/hd-textures); o app só leva junto o pacote pronto. No Mac os gráficos continuam desenhados na CPU, então a velocidade ali não é a do Switch.
+
+### Jogos que dão filas próprias ao processador gráfico
+
+O `GH4E69` grava os comandos de cada quadro num buffer seu e depois manda o processador gráfico ler esse buffer (`GXSetGPFifo` com uma fila que não é a da CPU), enquanto já grava o quadro seguinte em outro. O runtime só desenhava o que a CPU escrevia na fila ligada, então o jogo esperava um desenho que nunca vinha e avançava por tempo esgotado: um quadro a cada 44 campos. [gekko-gp-fifo.patch](../tools/patches/gekko-gp-fifo.patch) trata disso em três partes, todas inertes num jogo que não usa filas próprias:
+
+- **Leitura da fila.** Com a leitura ligada e a ligação desligada, os comandos entre os ponteiros de leitura e de escrita vão ao renderizador, como o processador do console os leria (`GCRT_GP_UNLINKED=0` desliga, `GCRT_GP_UNLINKED_LOG=1` registra cada leitura).
+- **O relógio do jogo espera o desenho.** Esse tipo de jogo desenha por referência o que deixou nos buffers e os regrava quando o processador gráfico termina; se o aviso demora mais de alguns campos, ele desiste e regrava assim mesmo. No console isso não acontece; aqui, atrás de uma tarefa longa do renderizador (as texturas de uma cena), acontecia. Agora um campo não começa enquanto a thread de GX esteve ocupada durante todo o campo anterior (`GCRT_GX_RETRACE_WAIT=0` desliga).
+- **Lista regravada não derruba o jogo.** Se mesmo assim uma lista chamada já não for uma lista, a chamada é pulada e o fluxo segue depois dela. O log conta os dois casos na linha `gp:`.
+
+O mesmo jogo pede uma cópia do EFB que o renderizador não fazia: para IA8 com a conversão para intensidade (o brilho da cena, ao entrar na fase). [gekko-ia8-intensity-copy.patch](../tools/patches/gekko-ia8-intensity-copy.patch) a acrescenta aos três caminhos da cópia (codificação na CPU, decodificação e shader) e ao teste `texture_copy_resident`; a exceção de cópia não suportada passou a listar os registradores, que é o que diz qual caso falta.
+
+Estado do `GH4E69` no Mac com isso: dos avisos legais até dentro da primeira fase, em 16:9 pela câmera do jogo. No Switch ainda não foi aberto.
 
 ## Switch Transfer (Mac ↔ Switch pelo USB)
 
