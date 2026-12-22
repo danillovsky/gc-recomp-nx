@@ -6,10 +6,14 @@ O projeto é uma camada sobre o [gekko-recomp](https://github.com/Producdevity/g
 
 ## Estado
 
-- **Jogos:** um, *Harry Potter and the Prisoner of Azkaban* (`GAZE69`, EUA, revisão 0). O port se chama Azkaban NX e fica em [ports/gaze69](ports/gaze69).
+- **Jogos:** dois.
+  - *Harry Potter and the Prisoner of Azkaban* (`GAZE69`, EUA, revisão 0): Azkaban NX, em [ports/gaze69](ports/gaze69). É o port medido no console; os números abaixo são dele.
+  - *Harry Potter and the Chamber of Secrets* (`GHSE69`, EUA, revisão 0): Chamber NX, em [ports/ghse69](ports/ghse69). Roda no Switch 1 do título ao gameplay, a 40–60 quadros por segundo nas cenas 3D do começo do jogo, com a imagem 16:9 feita pela câmera do próprio jogo.
 - **Switch 1 (Atmosphère):** o jogo roda do menu ao gameplay. No último teste medido no console (17 minutos de jogo) a mediana foi de 29,4 quadros/s, com 25–28 nas cenas com mais de 1.000 draws por quadro. O jogo original roda a 30.
 - **Mac Apple Silicon:** o jogo roda em janela ou tela cheia, mas os gráficos são desenhados na CPU (ANGLE sobre SwiftShader), o que limita a cena 3D a 17–27 quadros/s.
-- **Generalização:** os scripts e a camada do Switch ainda levam o nome e a configuração desse jogo. O [roadmap](ROADMAP.md) lista os passos para aceitar outros.
+- **Generalização:** o segundo port usa um runner comum ([ports/common](ports/common)) e scripts que recebem o jogo como parâmetro (`tools/*_port.sh`). O primeiro ainda tem os seus próprios, e a camada do Switch ainda mora na pasta dele. O [roadmap](ROADMAP.md) lista o que falta.
+- **Texturas ampliadas:** o runtime troca as texturas do jogo pelas de um pacote opcional (`textures.hdpack`) feito no Mac a partir das texturas que o seu disco mostra em jogo: ampliação 2x ou 4x por tipo de textura, compressão BC1/BC3, mipmaps e leitura sob demanda. Vale para os dois ports ([como fazer](docs/LABORATORIO.md#texturas-em-alta-resolução)). Conferido no Mac; no console ainda não foi testado.
+- **Resolução interna:** o renderizador desenha o quadro em até 3x o tamanho do GameCube e escolhe a escala sozinho enquanto o jogo roda, pelo tempo que os quadros levam; por padrão fica entre 640×480 e 960×720. Inclui filtro anisotrópico. Vale para os dois jogos ([como funciona](docs/LABORATORIO.md#resolução-interna-e-filtro-anisotrópico)). Conferido no Mac; no console ainda não foi testado.
 
 O histórico de cada build e de cada teste no console está em [docs/PROGRESS.md](docs/PROGRESS.md).
 
@@ -21,7 +25,9 @@ O histórico de cada build e de cada teste no console está em [docs/PROGRESS.md
 | Pasta `switch/` | `build/switch-package/switch/` | Vai para a raiz do cartão SD: NRO, configuração do jogo e `controls.ini` |
 | NSP *forwarder* | `build/switch-package/*.nsp` | Título instalável que aparece no menu do Switch e abre o NRO |
 
-Nenhuma saída contém código ou dados do jogo. O NRO traduz o código PowerPC na primeira abertura, a partir da imagem do disco que você coloca ao lado dele no cartão, e guarda a tradução em `cache/`.
+Esses são os caminhos do Azkaban NX. Os ports feitos com os scripts por jogo usam `build/<id>/`: `build/ghse69/switch-sd/switch/chamber-nx/chamber-nx.nro` e `build/ghse69/switch-package/`.
+
+Nenhuma saída contém código ou dados do jogo. O NRO traduz o código PowerPC na primeira abertura, a partir da imagem do disco que você coloca ao lado dele no cartão, e guarda a tradução em `cache/`. O pacote de texturas é a exceção: ele é feito no seu Mac a partir do seu disco, contém arte do jogo ampliada e, como o disco, fica fora do repositório.
 
 ## O que você precisa trazer
 
@@ -43,17 +49,25 @@ GAZE69_KEYS=caminho/do/prod.keys GAZE69_DISC="caminho/do/jogo.rvz" bash tools/bu
 
 O primeiro comando prepara o compilador (pacote Zig), o sysroot do devkitPro e as ferramentas do NRO em `.tools/`. O segundo compila o NRO e monta a pasta do cartão. O terceiro gera o NSP e o pacote final em `build/switch-package/`.
 
-O preparo ainda tem passos manuais: o checkout do gekko-recomp na revisão fixada com o [patch](tools/patches/gekko-gaze69-host-experiment.patch) aplicado, a ANGLE e o SDL2 para o Mac, e o nx-hbloader e o hacBrewPack para o NSP. Os comandos e as revisões estão em [docs/LABORATORIO.md](docs/LABORATORIO.md).
+Para o Chamber NX (e para qualquer port com `ports/<id>/port.env`), os dois últimos passos recebem o jogo como parâmetro. O NSP precisa de uma capa JPEG de 256×256 em `build/<id>/icon.jpg`:
+
+```sh
+bash tools/build_switch_port.sh ghse69
+PORT_KEYS=caminho/do/prod.keys PORT_DISC="caminho/do/jogo.iso" bash tools/build_switch_port_nsp.sh ghse69
+```
+
+O preparo ainda tem passos manuais: o checkout do gekko-recomp na revisão fixada com os dois patches de [tools/patches](tools/patches) aplicados, a ANGLE e o SDL2 para o Mac, e o nx-hbloader e o hacBrewPack para o NSP. Os comandos e as revisões estão em [docs/LABORATORIO.md](docs/LABORATORIO.md).
 
 Para rodar no Mac, depois do build descrito no mesmo documento:
 
 ```sh
 GAZE69_DISC="caminho/do/jogo.rvz" bash tools/run_gaze69.sh --windowed
+PORT_DISC="caminho/do/jogo.iso" bash tools/run_port.sh ghse69 --windowed
 ```
 
 ## Como é feito
 
-- **Tradução:** gekko-recomp `d9e63cca2619129923ce924ae2c09bbf01cb3bf2` e Starlet `417a87a0c5a88b965336909499f6adc8f0f5bf78`, com as mudanças deste projeto num [patch](tools/patches/gekko-gaze69-host-experiment.patch) sobre essas revisões. O código do jogo não é alterado.
+- **Tradução:** gekko-recomp `d9e63cca2619129923ce924ae2c09bbf01cb3bf2` e Starlet `417a87a0c5a88b965336909499f6adc8f0f5bf78`, com as mudanças deste projeto em dois patches sobre essas revisões: o [principal](tools/patches/gekko-gaze69-host-experiment.patch) e o do [gather pipe](tools/patches/gekko-ghse69-gather-reset.patch), que o segundo jogo exigiu. O código do jogo não é alterado.
 - **Camada do Switch** ([ports/gaze69/switch](ports/gaze69/switch)): memória do jogo e código traduzido no Horizon, threads posicionadas por núcleo (jogo, GX e GL), alocador por thread, shaders compilados antes do jogo e um amostrador que grava no log onde cada thread gasta tempo.
 - **Controles:** `controls.ini` no cartão; por padrão os botões ficam nas posições do controle do GameCube.
 - **Switch Transfer** ([tools/switch-transfer](tools/switch-transfer)): app do Mac que fala MTP com o DBI do Switch para enviar arquivos, baixar o log e instalar o NSP.

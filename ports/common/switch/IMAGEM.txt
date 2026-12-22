@@ -1,0 +1,58 @@
+Resolução interna e filtro de texturas
+======================================
+
+O GameCube desenha cada quadro em 640x480 (ou perto disso) e a tela amplia o
+quadro pronto. Este port pode desenhar o quadro maior do que isso: as bordas
+dos objetos, os textos e as texturas ficam mais nítidos, e as texturas
+ampliadas (TEXTURAS.txt) passam a aparecer em mais lugares.
+
+Sem configurar nada, o jogo escolhe sozinho entre 1x (640x480) e 1,5x
+(960x720, a altura da tela do Switch no modo portátil).
+
+Como o ajuste automático decide
+-------------------------------
+O jogo não sabe de antemão se o que limita os quadros por segundo é o
+processador ou a placa de vídeo. Ele descobre testando:
+
+- sobe um degrau e mede: se os quadros continuam saindo no mesmo ritmo,
+  fica; se ficam mais lentos, volta e espera mais antes de tentar de novo
+  (de 8 segundos até 2 minutos);
+- quando os quadros ficam mais lentos, desce um degrau e mede: se melhorou,
+  fica mais baixo; se não melhorou, a causa é outra e ele volta.
+
+Cada teste dura entre meio segundo e um segundo. A troca de resolução não
+interrompe o jogo; o que se vê é a imagem ficar um pouco mais ou menos
+nítida. No pior caso o jogo fica em 1x, que é a imagem de antes.
+
+Escolher à mão
+--------------
+Crie ou edite settings.ini na pasta do jogo (ao lado do .nro):
+
+    render_scale = auto     padrão: o jogo escolhe entre 1x e o máximo
+    render_scale = 1        640x480 fixo, como era antes
+    render_scale = 1.5      960x720 fixo
+    render_scale = 2        1280x960 fixo (para a TV, se sobrar desempenho)
+    render_scale = 0.5      320x240 fixo (só para medir: mostra se a placa
+                            de vídeo é o que limita os quadros)
+
+    render_scale_max = 2    com auto: o máximo passa de 1,5x para 2x
+
+Valores aceitos: 0.5, 1, 1.5, 2, 2.5 e 3.
+
+Filtro anisotrópico
+-------------------
+Deixa mais nítidos os pisos e as paredes vistos de lado. Vem ligado em 4x.
+
+    anisotropy = 1      desligado
+    anisotropy = 4      padrão
+    anisotropy = 8      mais forte (16 é o máximo)
+
+O que não muda
+--------------
+- Menus, legendas e ícones continuam com as proporções de antes; só ficam
+  com as bordas mais limpas.
+- Efeitos que o jogo faz copiando a tela para uma textura (reflexos, alguns
+  borrões) continuam na resolução do GameCube.
+
+O log.txt registra a resolução escolhida ao abrir ("drawn at ...") e cada
+troca do ajuste automático, em linhas que começam com "render scale:".

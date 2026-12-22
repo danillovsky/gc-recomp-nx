@@ -11,6 +11,8 @@ struct RemoteEntry: Identifiable, Hashable {
     /// MTP: the storage and object handle (0xFFFFFFFF is a storage's root).
     var storage: UInt32 = 0
     var handle: UInt32 = 0
+    /// MTP: the modification date as the device writes it ("YYYYMMDDThhmmss"), or empty.
+    var modified: String = ""
     var id: String { path.isEmpty ? "\(storage):\(handle)" : path }
 }
 

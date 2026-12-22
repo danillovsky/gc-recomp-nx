@@ -1,0 +1,27 @@
+# Chamber NX (GHSE69): texturas que a ordenação automática de tools/hd-textures/hdpack não
+# distingue e que a tabela de ampliação pede em 4x. Uma por linha: chave, fator, nota.
+# As chaves são as do despejo (textures.dump); `hdpack list` e `hdpack sheet` mostram as demais.
+# As classes automáticas: ui 4x, world 2x, cutout 2x, distant 2x, effect 2x.
+
+7418aab8615b069a 4 rosto 256x256
+b5f14d9dbf851021 4 rosto 128x128
+d4f4d01dc13a1c01 4 rosto 128x128
+f23fb469b14261b1 4 rosto 64x64
+0cf33e15aa5e1040 4 placa ou emblema 128x128
+133e053717443811 4 placa ou emblema 128x128
+5af12ac9184fb002 4 placa ou emblema 128x128
+a4161bb321ef2008 4 placa ou emblema 128x128
+acfa3b87af2619af 4 placa ou emblema 128x128
+dad56b58ba9e7b7a 4 placa ou emblema 128x128
+dbd28278c73b1ccf 4 placa ou emblema 128x128
+0dc60a840a7c05f0 4 placa ou emblema 128x128
+ceddb577ceaae766 4 placa ou emblema 128x128
+328e138375fb380a 4 placa ou emblema 64x64
+de30dd6ee85070a2 4 placa ou emblema 64x64
+c9ce92cb49568947 4 placa ou emblema 64x16
+0f74fecb59ef3531 4 livro 128x64
+40590412e19aec91 4 livro 128x64
+7ab414a4b0b3e0bb 4 livro 128x64
+dd753008a3070d7c 4 livro 128x64
+79d82bd18f01883e 4 quadro 128x128
+8cd14bf244237157 4 quadro 32x32

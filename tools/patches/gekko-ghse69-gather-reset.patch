@@ -1,0 +1,19 @@
+diff --git a/runtime/src/cpu.cpp b/runtime/src/cpu.cpp
+index 5100c5c..1b088a9 100644
+--- a/runtime/src/cpu.cpp
++++ b/runtime/src/cpu.cpp
+@@ -353,6 +353,14 @@ void gc_mtspr(gc_ctx* c, uint32_t n, uint32_t value) {
+     case 22: write_dec(value); return;
+     case 284: set_timebase((timebase() & 0xFFFFFFFF00000000ull) | value); return;
+     case 285: set_timebase((timebase() & 0xFFFFFFFFull) | (std::uint64_t(value) << 32)); return;
++    case 921:
++        // WPAR: a write restarts the gather buffer. Its complete bursts have left; the bytes of
++        // the open one are dropped, as on the console. GXResetWriteGatherPipe relies on it:
++        // GHSE69 builds each display list twice and stops if the two lengths differ.
++        gc_gather_burst();
++        gc_gp.fill = 0;
++        sprs[921] = value;
++        return;
+     case 923:
+         sprs[923] = value;
+         if (value & 2) locked_cache_dma();

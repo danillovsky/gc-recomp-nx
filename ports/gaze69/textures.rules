@@ -1,0 +1,23 @@
+# Azkaban NX (GAZE69): texturas que a ordenação automática de tools/hd-textures/hdpack não
+# distingue e que a tabela de ampliação pede em 4x. Uma por linha: chave, fator, nota.
+# As chaves são as do despejo (textures.dump); `hdpack list` e `hdpack sheet` mostram as demais.
+# As classes automáticas: ui 4x, world 2x, cutout 2x, distant 2x, effect 2x.
+
+1a78118143f9c660 4 rosto 256x256
+a0d04196305b4afe 4 rosto 128x256
+efa80b8aebb5be94 4 rosto 128x256
+e6cdda140256beab 4 rosto 64x64
+0a7b39a172c11dc1 4 rosto 32x32
+d76a4612e75864c2 4 rosto 32x32
+70338c8b46ec5d00 4 livro 128x128
+81df4aa054eed77b 4 livro 128x128
+88494ad0df74c061 4 livro 128x128
+8898fba7b26a611c 4 livro 128x128
+46f81e1f855b9b31 4 placa ou emblema 128x128
+563beaca556558f6 4 placa ou emblema 128x128
+6eb0b398face460b 4 placa ou emblema 128x128
+9c63befb79d52429 4 placa ou emblema 128x128
+cd0ffdbc90ef5161 4 placa ou emblema 128x128
+d37da0c20047c077 4 placa ou emblema 128x128
+ca79dd0031b44023 4 placa ou emblema 128x32
+ce045cb4291ccf52 4 quadro 64x64

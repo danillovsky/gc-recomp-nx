@@ -259,10 +259,12 @@ final class MTPStore: RemoteStore {
         r.at += 2 + 4 * 6 + 4   // thumbnail and image fields, parent
         _ = r.u16(); _ = r.u32(); _ = r.u32()
         let name = r.string()
+        _ = r.string()                 // capture date
+        let modified = r.string()      // "YYYYMMDDThhmmss", when the device gives one
         if size == 0xFFFFFFFF, let value = try? data(.getObjectPropValue, [handle, UInt32(propSize)], "Tamanho") {
             var big = Reader(data: value); size = big.u64()
         }
-        return RemoteEntry(name: name, isFolder: format == formatFolder, size: size, storage: storage, handle: handle)
+        return RemoteEntry(name: name, isFolder: format == formatFolder, size: size, storage: storage, handle: handle, modified: modified)
     }
 
     private func sendInfo(name: String, size: UInt64, folder: Bool, into parent: RemoteEntry) throws -> UInt32 {

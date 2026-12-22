@@ -1,0 +1,37 @@
+Chamber NX — Harry Potter and the Chamber of Secrets (GameCube GHSE69, rev. 0) em ARM64 no Switch 1
+
+Requisitos: Switch 1 com Atmosphere, sigpatches e um instalador de NSP (DBI, Goldleaf ou Tinfoil).
+
+1. Copie a pasta "switch" para a raiz do cartao SD (junte com a pasta switch que ja existe).
+   Ela deve ficar assim: sdmc:/switch/chamber-nx/
+      chamber-nx.nro    o jogo (tradutor de PowerPC para ARM64 + runtime)
+      ghse69.cfg        configuracao da traducao
+      controls.ini      mapeamento dos controles (pode editar)
+      *.rvz/.iso/.gcm   a imagem do disco GHSE69 (a sua copia)
+      textures.hdpack   texturas ampliadas (opcional; veja TEXTURAS.txt)
+2. Instale o arquivo .nsp com o instalador. Ele cria o icone "Harry Potter and the Chamber of
+   Secrets" no menu do Switch, que abre o chamber-nx.nro.
+   (Sem instalar, tambem da para abrir o chamber-nx.nro pelo Homebrew Menu, de preferencia
+   segurando R ao abrir um jogo, para ter a memoria completa.)
+3. Na primeira abertura o jogo traduz o codigo do disco (barra de progresso) e grava o resultado
+   em cache/. As aberturas seguintes comecam direto.
+
+Controles padrao: os botoes A, B, X e Y ficam nas posicoes do controle do GameCube (A embaixo,
+B a esquerda, X a direita, Y em cima); Start = +; Z = R; L = ZL (ou L); R = ZR; analogico esquerdo
+= analogico; analogico direito = C-stick; direcional. O controls.ini explica como trocar.
+
+Imagem: 16:9, ocupando a tela toda. As cenas 3D ganham visao mais larga pela camera do proprio
+jogo, que passa a desenhar tambem o que fica nas laterais; menus e textos em 2D sao esticados.
+No settings.ini da pasta: "widescreen = 0" volta a imagem 4:3 original; "wide_camera = 0" deixa
+o alargamento so por conta do renderizador (objetos perto das bordas podem sumir).
+
+Resolucao: o jogo desenha entre 640x480 e 960x720 e escolhe sozinho, conforme o desempenho; o
+filtro anisotropico vem em 4x. No settings.ini: "render_scale = 1" fixa em 640x480, como era
+antes; "render_scale = 1.5" ou "2" fixam mais alto; "anisotropy = 1" desliga o filtro. O
+IMAGEM.txt explica.
+
+Texturas: com o arquivo textures.hdpack na pasta, o jogo troca as texturas pelas versoes
+ampliadas enquanto desenha. "hd_textures = 0" no settings.ini desliga; "texture_dump = 1" grava
+em textures.dump as texturas das areas que o pacote ainda nao cobre. O TEXTURAS.txt explica.
+
+Problemas: o arquivo sdmc:/switch/chamber-nx/log.txt registra o que aconteceu na ultima execucao.

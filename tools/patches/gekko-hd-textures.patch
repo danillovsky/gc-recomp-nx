@@ -1,0 +1,724 @@
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -13,6 +13,7 @@
+ #include <SDL.h>
+ #include <GLES3/gl31.h>
+ #include <starlet/disc/image.hpp>
++#include <starlet/gx/gles/hd_textures.hpp>
+ #include <starlet/gx/gles/renderer.hpp>
+ #include <starlet/host/audio_output.hpp>
+ #include <starlet/host/controllers.hpp>
+@@ -903,6 +904,13 @@
+         });
+     mkdir(saves.c_str(), 0755);
+     mkdir(cache.c_str(), 0755);
++    // Larger textures: textures.hdpack beside the saves and the cache, read while the game draws;
++    // settings.ini there can ignore it ("hd_textures = 0") or collect the game's own textures for
++    // the tool that builds it ("texture_dump = 1", into textures.dump).
++    {
++        const auto slash = cache.find_last_of('/');
++        starlet::gx::hd::configure(slash == std::string::npos ? std::string(".") : cache.substr(0, slash));
++    }
+ #ifdef PORT_HAS_OVERLAY
+     overlay::open_controllers = [&pads] { pads.open_controllers(); };
+ #endif
+diff --git a/third_party/starlet/include/starlet/gx/gles/hd_textures.hpp b/third_party/starlet/include/starlet/gx/gles/hd_textures.hpp
+new file mode 100644
+--- /dev/null
++++ b/third_party/starlet/include/starlet/gx/gles/hd_textures.hpp
+@@ -0,0 +1,73 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++// Larger images for a game's textures, prepared away from the console.
++//
++// A texture is known by what it holds: its format, its size, the bytes of its largest level and
++// the palette it reads. Addresses and sampler state do not count, so one image serves every use.
++// A pack file lists such keys with an image each, in levels from the largest down, compressed or
++// not. The direct renderer draws with the game's own texture first, asks for the pack's image in
++// the background and swaps it in when it has been read; nothing else waits on the file.
++//
++// The same key names a texture in a dump file, which collects the game's own decoded textures
++// for the tool that builds the pack. Textures that keep changing (video frames, copies of the
++// screen) are neither dumped nor replaced.
++namespace starlet::gx::hd {
++
++enum class Encoding : std::uint8_t { rgba8 = 0, bc1 = 1, bc3 = 2 };
++
++struct Image {
++    std::uint16_t width = 0, height = 0; // Of the largest level.
++    std::uint8_t levels = 0;
++    // How many times the game's texture was doubled: the image's level `shift` has its size.
++    std::uint8_t shift = 0;
++    Encoding encoding = Encoding::rgba8;
++    std::vector<std::uint8_t> bytes; // The levels, largest first, one after the other.
++};
++// Bytes of one level in an encoding.
++std::size_t level_bytes(Encoding, unsigned width, unsigned height);
++// A compressed image as RGBA8, for a driver without the format.
++void decode(Image&);
++
++// What a dump record keeps of a texture besides its texels: enough to sort it by use later.
++struct Original {
++    std::uint64_t key = 0;
++    std::uint16_t width = 0, height = 0;
++    std::uint8_t format = 0, levels = 0, wrap_s = 0, wrap_t = 0, min_filter = 0, magnify = 0;
++    // Registers of the draw that showed it: XF projection type, BP blend mode, alpha test,
++    // depth mode and generation mode.
++    std::uint32_t projection = 0, blend = 0, alpha_test = 0, depth = 0, generation = 0;
++};
++
++// Main thread, before the renderer starts. folder holds settings.ini, textures.hdpack and
++// textures.dump: "hd_textures = 0" in the settings ignores the pack, "texture_dump = 1" writes the
++// dump. GCRT_HD_TEXTURES (0, or a pack's path) and GCRT_TEXTURE_DUMP (a dump's path) override them.
++void configure(const std::string& folder);
++// Whether a pack is open or a dump is being written; false costs the renderer nothing.
++bool enabled();
++bool dumping();
++// A pack is open: its images take more room than the game's textures.
++bool replacing();
++
++std::uint64_t key(unsigned format, unsigned width, unsigned height, std::uint64_t texels, std::uint64_t palette);
++
++// Owner thread of the renderer's textures.
++bool listed(std::uint64_t key);
++void request(std::uint64_t key);
++enum class Fetch { waiting, ready, absent };
++// ready hands the image over; absent means it was never asked for, or was let go: ask again.
++Fetch fetch(std::uint64_t key, std::shared_ptr<const Image>& image);
++bool wants_dump(std::uint64_t key);
++void dump(const Original&, const std::uint8_t* rgba, std::size_t bytes);
++
++// GL thread, once: whether the driver takes S3TC images.
++void set_compressed_support(bool s3tc);
++// -1 until set_compressed_support.
++int compressed_support();
++
++} // namespace starlet::gx::hd
+--- a/third_party/starlet/src/gx/CMakeLists.txt
++++ b/third_party/starlet/src/gx/CMakeLists.txt
+@@ -41,6 +41,7 @@
+     add_library(starlet_gx_gles_objects OBJECT
+         gles/renderer.cpp
+         gles/direct.cpp
++        gles/hd_textures.cpp
+         gles/program_builder.cpp
+         gles/program_cache.cpp
+         gles/program_list.cpp
+--- a/third_party/starlet/src/gx/gles/direct.cpp
++++ b/third_party/starlet/src/gx/gles/direct.cpp
+@@ -1,5 +1,6 @@
+ #include "starlet/gx/sync_stats.hpp"
+ #include "starlet/gx/gles/direct.hpp"
++#include "starlet/gx/gles/hd_textures.hpp"
+ #include "starlet/gx/gles/program_builder.hpp"
+ #include "starlet/gx/gles/program_cache.hpp"
+ #include "starlet/gx/gles/program_list.hpp"
+@@ -316,6 +317,11 @@
+         bool volatile_data = false;
+         // Source bytes of a large texture that has changed, as last decoded; see update_rows.
+         std::vector<std::uint8_t> shadow;
++        // A larger image from a pack (hd_textures.hpp). hd: 0 none, 1 asked for, 2 drawn with,
++        // 3 given up. born: the frame of the last decode; a dump waits for the texels to settle.
++        std::uint64_t hd_key = 0, born = 0;
++        std::uint8_t hd = 0, hd_shift = 0, hd_tries = 0;
++        bool dumped = false;
+     };
+     struct Run { StreamFormat format; std::uint32_t base = 0, vertices = 0; };
+     // Converted indexed geometry resident in its own GL buffers; only the FIFO
+@@ -1415,21 +1421,38 @@
+             last_program.valid = false;
+         }
+     }
+-    GLuint sampler(const TextureSampler& s) {
++    // shift: the texture bound is a pack's image, doubled that many times (fast shading only).
++    // The driver counts levels from its largest one, so the game's range moves down by shift. A
++    // texture the game samples without levels takes the first shift of them: drawn at its own
++    // size it reads the level of that size, as before, and it is only sharper when enlarged.
++    GLuint sampler(const TextureSampler& s, unsigned shift = 0) {
+         const bool fast = limits.shading == DirectShading::fast;
+         std::uint32_t key = std::uint32_t(s.wrap_s) | (std::uint32_t(s.wrap_t) << 2) |
+                             (std::uint32_t(s.min_filter) << 4) | (std::uint32_t(s.linear_magnification) << 7);
+         if (fast) key |= (std::uint32_t(s.min_lod_sixteenths) << 8) | (std::uint32_t(s.max_lod_sixteenths) << 20);
++        key |= std::uint32_t(shift) << 28;
++        // Measurement (GCRT_HD_TEXTURES_AB=N): every other N frames the image's larger levels are
++        // left out, which shows the game's own texels in the same scene.
++        static const unsigned compare = [] { const char* e = std::getenv("GCRT_HD_TEXTURES_AB"); return e ? unsigned(std::atoi(e)) : 0u; }();
++        const bool own = shift && compare && (frame / compare) % 2 == 1;
++        if (own) key |= 1u << 31;
+         for (const auto& entry : samplers) if (entry.first == key) return entry.second;
+         const GLuint name = take(Kind::sampler);
+-        pending.push_back([name, s, fast] {
+-            glSamplerParameteri(name, GL_TEXTURE_MIN_FILTER, min_filter(s.min_filter));
++        pending.push_back([name, s, fast, shift, own] {
++            const bool plain = s.min_filter == TextureMinFilter::nearest || s.min_filter == TextureMinFilter::linear;
++            GLenum minify = min_filter(s.min_filter);
++            if (shift && plain) minify = s.min_filter == TextureMinFilter::linear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST;
++            glSamplerParameteri(name, GL_TEXTURE_MIN_FILTER, minify);
+             glSamplerParameteri(name, GL_TEXTURE_MAG_FILTER, s.linear_magnification ? GL_LINEAR : GL_NEAREST);
+             glSamplerParameteri(name, GL_TEXTURE_WRAP_S, wrap(s.wrap_s));
+             glSamplerParameteri(name, GL_TEXTURE_WRAP_T, wrap(s.wrap_t));
+-            if (fast) {
+-                glSamplerParameterf(name, GL_TEXTURE_MIN_LOD, s.min_lod_sixteenths / 16.0f);
+-                glSamplerParameterf(name, GL_TEXTURE_MAX_LOD, s.max_lod_sixteenths / 16.0f);
++            const float first = own ? float(shift) : 0.0f;
++            if (shift && plain) {
++                glSamplerParameterf(name, GL_TEXTURE_MIN_LOD, first);
++                glSamplerParameterf(name, GL_TEXTURE_MAX_LOD, float(shift));
++            } else if (fast) {
++                glSamplerParameterf(name, GL_TEXTURE_MIN_LOD, std::max(first, s.min_lod_sixteenths / 16.0f));
++                glSamplerParameterf(name, GL_TEXTURE_MAX_LOD, s.max_lod_sixteenths / 16.0f + float(shift));
+             }
+         });
+         samplers.emplace_back(key, name);
+@@ -1461,9 +1484,77 @@
+         ++stats.texture_uploads;
+         const auto& last = levels.back();
+         entry.source_bytes = last.source_offset + last.source_size;
++    }
++    // The pack's image takes the place of the game's texture, in a GL texture of its own.
++    void upload_hd(Texture& entry, std::shared_ptr<const hd::Image> image) {
++        retire_texture(entry.name);
++        stats.texture_bytes -= entry.bytes;
++        // Without the driver's support the image is uploaded decoded, four bytes a texel.
++        entry.bytes = image->encoding == hd::Encoding::rgba8 || hd::compressed_support() == 1
++            ? image->bytes.size() : std::size_t{image->width} * image->height * 4 * 4 / 3;
++        if (hd_frame != frame) { hd_frame = frame; hd_frame_bytes = 0; }
++        hd_frame_bytes += entry.bytes;
++        entry.name = take(Kind::texture);
++        if (!hd_probed) {
++            hd_probed = true;
++            pending.push_back([] {
++                bool s3tc = false;
++                GLint extensions = 0;
++                glGetIntegerv(GL_NUM_EXTENSIONS, &extensions);
++                for (GLint i = 0; i < extensions; ++i) {
++                    const auto* name = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, GLuint(i)));
++                    if (name && !std::strcmp(name, "GL_EXT_texture_compression_s3tc")) s3tc = true;
++                }
++                hd::set_compressed_support(s3tc);
++            });
++        }
++        pending.push_back([name = entry.name, image] {
++            sync_stats::Task timed("seg: texture upload");
++            std::shared_ptr<const hd::Image> source = image;
++            if (source->encoding != hd::Encoding::rgba8 && hd::compressed_support() != 1) {
++                auto plain = std::make_shared<hd::Image>(*source);
++                hd::decode(*plain);
++                source = std::move(plain);
++            }
++            const bool compressed = source->encoding != hd::Encoding::rgba8;
++            // COMPRESSED_RGB_S3TC_DXT1_EXT and COMPRESSED_RGBA_S3TC_DXT5_EXT.
++            const GLenum internal = !compressed ? GL_RGBA8 : source->encoding == hd::Encoding::bc1 ? 0x83F0 : 0x83F3;
++            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, name);
++            glTexStorage2D(GL_TEXTURE_2D, source->levels, internal, source->width, source->height);
++            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
++            glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++            glPixelStorei(GL_UNPACK_SKIP_ROWS, 0); glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
++            unsigned width = source->width, height = source->height;
++            const std::uint8_t* data = source->bytes.data();
++            for (unsigned lod = 0; lod < source->levels; ++lod) {
++                const auto bytes = hd::level_bytes(source->encoding, width, height);
++                if (compressed) glCompressedTexSubImage2D(GL_TEXTURE_2D, GLint(lod), 0, 0, GLsizei(width), GLsizei(height), internal, GLsizei(bytes), data);
++                else glTexSubImage2D(GL_TEXTURE_2D, GLint(lod), 0, 0, GLsizei(width), GLsizei(height), GL_RGBA, GL_UNSIGNED_BYTE, data);
++                data += bytes;
++                width = std::max(1u, width / 2); height = std::max(1u, height / 2);
++            }
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, GLint(source->levels - 1));
++        });
++        stats.texture_bytes += entry.bytes;
++        ++stats.texture_uploads;
++        entry.hd = 2; entry.hd_shift = image->shift;
++        entry.shadow.clear();
++        ++hd_drawn; hd_drawn_bytes += entry.bytes;
++        if (hd_drawn % 100 == 1) std::fprintf(stderr, "hd textures: %llu drawn with so far, %llu MiB\n",
++            static_cast<unsigned long long>(hd_drawn), static_cast<unsigned long long>(hd_drawn_bytes >> 20));
++        textures_changed();
+     }
++    bool hd_probed = false;
++    std::uint64_t hd_drawn = 0, hd_drawn_bytes = 0, hd_frame = 0;
++    // What one frame uploads of a pack's images: a scene's worth arriving at once would hold the frame.
++    std::size_t hd_frame_bytes = 0;
++    static constexpr std::size_t hd_bytes_a_frame = 2 * 1024 * 1024;
++    // Set by texture(): how many times the texture it returned was doubled; see sampler().
++    unsigned texture_shift = 0;
+     GLuint texture(const State& state, unsigned map, const TextureDescriptor& d, MemoryReader& memory, TextureCmprModel cmpr) {
+         ++stats.texture_lookups;
++        texture_shift = 0;
+         TextureKey key;
+         key.address = d.address; key.image = d.bp_words[2];
+         const auto filter = static_cast<unsigned>(d.sampler.min_filter);
+@@ -1552,7 +1643,50 @@
+             if (!captured) throw std::runtime_error(captured.message);
+             upload(t, captured.snapshot);
+             t.content = content(t);
++            t.hd = 0; t.hd_shift = 0; t.hd_tries = 0; t.hd_key = 0; t.dumped = false; t.born = frame;
++            if (!hd::enabled() || limits.shading != DirectShading::fast) return;
++            // The key names the largest level alone, whatever range of levels this use reads.
++            const auto& first = captured.snapshot->levels()[0];
++            std::uint64_t texels = t.content;
++            if (first.source_size != t.source_bytes) {
++                ByteView view = memory.view(d.address, first.source_size);
++                if (!view.data || view.size != first.source_size) {
++                    scratch.resize(first.source_size);
++                    if (!memory.copy(d.address, scratch.data(), first.source_size)) return;
++                    view = {scratch.data(), scratch.size()};
++                }
++                texels = hash_bytes(view.data, view.size);
++            }
++            t.hd_key = hd::key(static_cast<unsigned>(d.format), d.width, d.height, texels, key.palette_hash);
++            if (hd::listed(t.hd_key)) { hd::request(t.hd_key); t.hd = 1; }
+         };
++        // Once a frame per texture: take the pack's image when it has been read, and dump the
++        // game's texels once they have stayed the same for half a second.
++        auto larger = [&](Texture& t) {
++            if (t.hd == 1 && (hd_frame != frame || hd_frame_bytes < hd_bytes_a_frame)) {
++                std::shared_ptr<const hd::Image> image;
++                const auto fetched = hd::fetch(t.hd_key, image);
++                if (fetched == hd::Fetch::ready) upload_hd(t, std::move(image));
++                else if (fetched == hd::Fetch::absent) {
++                    if (++t.hd_tries > 3) t.hd = 3;
++                    else hd::request(t.hd_key);
++                }
++            }
++            if (!t.hd_key || t.dumped || t.volatile_data || frame < t.born + 30 || !hd::dumping()) return;
++            t.dumped = true;
++            if (!hd::wants_dump(t.hd_key) || content(t) != t.content) return;
++            const auto captured = capture_texture(state, static_cast<std::uint8_t>(map), memory, cmpr, {}, nullptr);
++            if (!captured) return;
++            hd::Original o;
++            o.key = t.hd_key; o.width = d.width; o.height = d.height;
++            o.format = static_cast<std::uint8_t>(d.format); o.levels = static_cast<std::uint8_t>(t.key.levels);
++            o.wrap_s = static_cast<std::uint8_t>(d.sampler.wrap_s); o.wrap_t = static_cast<std::uint8_t>(d.sampler.wrap_t);
++            o.min_filter = static_cast<std::uint8_t>(d.sampler.min_filter); o.magnify = d.sampler.linear_magnification;
++            o.projection = state.xf(0x1026); o.blend = state.bp(0x41); o.alpha_test = state.bp(0xf3);
++            o.depth = state.bp(0x40); o.generation = state.bp(0x00);
++            const auto& level = captured.snapshot->levels()[0];
++            hd::dump(o, level.rgba.data(), level.rgba.size());
++        };
+         if (entry) {
+             if (limits.verify_textures || entry->validated != frame) {
+                 const auto generation = generation_of(*entry);
+@@ -1564,10 +1698,14 @@
+                     if (hash != entry->content) {
+                         ++stats.texture_mutations;
+                         if (generation && generation == entry->generation) entry->volatile_data = true;
+-                        if (!update_rows(*entry, hash)) decode(*entry);
++                        // A pack's image has another size: the game's texture comes back whole. One
++                        // that changes row by row is neither replaced nor dumped.
++                        if (entry->hd == 2 || !update_rows(*entry, hash)) decode(*entry);
++                        else { entry->hd = 0; entry->hd_key = 0; }
+                     }
+                     entry->generation = generation_of(*entry);
+                 }
++                if (entry->hd_key) larger(*entry);
+                 entry->validated = frame;
+             }
+         } else {
+@@ -1581,6 +1719,7 @@
+             texture_index.emplace(key_hash, entry);
+         }
+         entry->used = ++sequence; entry->segment = segment;
++        if (entry->hd == 2 && composing.empty()) texture_shift = entry->hd_shift;
+         const auto name = composing.empty() ? entry->name : compose(entry->name, entry->content, d);
+         evict_textures();
+         return name;
+@@ -2239,8 +2378,11 @@
+         publish();
+     }
+     void evict_textures() {
+-        while (textures.size() > limits.textures || stats.texture_bytes > limits.texture_bytes) {
+-            const bool in_use_fits = textures.size() <= limits.textures && stats.texture_bytes <= limits.texture_bytes_in_use;
++        // A pack's images are larger than the textures the limits were sized for; within the same
++        // limits, textures out of view for a frame would leave and be read from the pack again.
++        const std::size_t room = hd::replacing() ? 4 : 1;
++        while (textures.size() > limits.textures || stats.texture_bytes > limits.texture_bytes * room) {
++            const bool in_use_fits = textures.size() <= limits.textures && stats.texture_bytes <= limits.texture_bytes_in_use * room;
+             if (in_use_fits && textures_in_use == frame) return;
+             auto oldest = textures.end();
+             for (auto it = textures.begin(); it != textures.end(); ++it)
+@@ -3019,7 +3161,7 @@
+             const auto planned = state_view(planned_index);
+             for (unsigned map = 0; map < 8; ++map) if (p->plan->maps & (1u << map)) {
+                 names[map] = texture(state, map, planned.textures[map], memory, cmpr);
+-                samplers_used[map] = sampler(planned.textures[map].sampler);
++                samplers_used[map] = sampler(planned.textures[map].sampler, texture_shift);
+             }
+             batch = {true, segment, frame, p, planned_index, names, samplers_used, expanded,
+                      batched_zero_alpha_exact(*p->plan, planned.raster_state) ? batched_zero_alpha : 0u};
+@@ -3207,7 +3349,7 @@
+             last_textures.textures.fill(0); last_textures.samplers.fill(0);
+             for (unsigned map = 0; map < 8; ++map) if (p.plan->maps & (1u << map)) {
+                 last_textures.textures[map] = texture(state, map, planned.textures[map], memory, cmpr);
+-                last_textures.samplers[map] = sampler(planned.textures[map].sampler);
++                last_textures.samplers[map] = sampler(planned.textures[map].sampler, texture_shift);
+                 last_textures.palettes[map] = palette_generation(state, planned.textures[map]);
+             }
+             last_textures.valid = true; last_textures.bp = state.bp_revision(); last_textures.segment = segment;
+diff --git a/third_party/starlet/src/gx/gles/hd_textures.cpp b/third_party/starlet/src/gx/gles/hd_textures.cpp
+new file mode 100644
+--- /dev/null
++++ b/third_party/starlet/src/gx/gles/hd_textures.cpp
+@@ -0,0 +1,356 @@
++#include "starlet/gx/gles/hd_textures.hpp"
++#include "starlet/thread_role.hpp"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <mutex>
++#include <thread>
++#include <unordered_map>
++#include <unordered_set>
++
++namespace starlet::gx::hd {
++namespace {
++
++// Pack file, little-endian: "GCHDPACK", u32 version, u32 count, then count entries sorted by
++// key, then the images.
++constexpr char pack_magic[8] = {'G', 'C', 'H', 'D', 'P', 'A', 'C', 'K'};
++constexpr std::uint32_t pack_version = 1;
++struct Entry {
++    std::uint64_t key, offset;
++    std::uint32_t bytes;
++    std::uint16_t width, height;
++    std::uint8_t levels, encoding, shift, flags;
++    std::uint32_t reserved;
++};
++static_assert(sizeof(Entry) == 32, "pack entries are 32 bytes");
++
++// Dump file: records "GCTD", u32 bytes that follow, then a 44-byte head (u64 key, u16 width and
++// height, u8 format, levels, wrap s and t, minification filter and magnification, u16 zero, u32
++// projection, blend, alpha test, depth and generation registers, u32 texel bytes) and the RGBA8
++// texels.
++constexpr std::uint32_t dump_magic = 0x44544347u;
++constexpr std::size_t dump_head_bytes = 44;
++// A dump stops growing here; a whole game's textures are far smaller.
++constexpr std::uint64_t dump_limit = 3ull << 30;
++
++struct Ready {
++    std::shared_ptr<const Image> image;
++    std::chrono::steady_clock::time_point since;
++};
++
++struct Pack {
++    std::string path;
++    std::vector<Entry> entries;
++    std::FILE* file = nullptr; // Worker thread.
++    std::mutex mutex;
++    std::condition_variable wake;
++    std::deque<std::uint64_t> wanted;
++    std::unordered_set<std::uint64_t> asked;
++    std::unordered_map<std::uint64_t, Ready> ready;
++    std::thread worker;
++    std::uint64_t loaded = 0, loaded_bytes = 0;
++
++    const Entry* find(std::uint64_t key) const {
++        const auto it = std::lower_bound(entries.begin(), entries.end(), key, [](const Entry& e, std::uint64_t k) { return e.key < k; });
++        return it != entries.end() && it->key == key ? &*it : nullptr;
++    }
++};
++Pack* pack = nullptr;
++std::atomic<bool> active{false}, dump_on{false};
++std::atomic<int> s3tc{-1};
++
++struct Dump {
++    std::FILE* file = nullptr;
++    std::unordered_set<std::uint64_t> known;
++    std::uint64_t bytes = 0;
++};
++Dump* dumped = nullptr;
++
++void put16(std::uint8_t* p, unsigned v) { p[0] = std::uint8_t(v); p[1] = std::uint8_t(v >> 8); }
++void put32(std::uint8_t* p, std::uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = std::uint8_t(v >> (8 * i)); }
++void put64(std::uint8_t* p, std::uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = std::uint8_t(v >> (8 * i)); }
++std::uint32_t get32(const std::uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (std::uint32_t(p[3]) << 24); }
++std::uint64_t get64(const std::uint8_t* p) { return get32(p) | (std::uint64_t(get32(p + 4)) << 32); }
++
++// "name = value" in a settings file; fallback without the file or the line.
++long setting(const std::string& path, const char* name, long fallback) {
++    std::FILE* f = std::fopen(path.c_str(), "r");
++    if (!f) return fallback;
++    char line[256];
++    const std::size_t length = std::strlen(name);
++    while (std::fgets(line, sizeof line, f)) {
++        const char* p = line;
++        while (*p == ' ' || *p == '\t') ++p;
++        if (std::strncmp(p, name, length)) continue;
++        p += length;
++        while (*p == ' ' || *p == '\t') ++p;
++        if (*p != '=') continue;
++        fallback = std::strtol(p + 1, nullptr, 10);
++    }
++    std::fclose(f);
++    return fallback;
++}
++
++void work() {
++    starlet::thread_started(starlet::ThreadRole::shader_builder);
++    auto& p = *pack;
++    p.file = std::fopen(p.path.c_str(), "rb");
++    std::unique_lock<std::mutex> lock(p.mutex);
++    for (;;) {
++        p.wake.wait(lock, [&] { return !p.wanted.empty(); });
++        const auto key = p.wanted.front();
++        p.wanted.pop_front();
++        const Entry* e = p.find(key);
++        lock.unlock();
++        std::shared_ptr<Image> image;
++        if (e && p.file) {
++            image = std::make_shared<Image>();
++            image->width = e->width; image->height = e->height; image->levels = e->levels; image->shift = e->shift;
++            image->encoding = static_cast<Encoding>(e->encoding);
++            // The upload reads level after level out of these bytes: they must all be there.
++            std::size_t expected = 0;
++            for (unsigned lod = 0, w = e->width, h = e->height; lod < e->levels; ++lod, w = std::max(1u, w / 2), h = std::max(1u, h / 2))
++                expected += level_bytes(image->encoding, w, h);
++            image->bytes.resize(e->bytes);
++            if (expected != e->bytes) image.reset();
++            else if (std::fseek(p.file, static_cast<long>(e->offset), SEEK_SET) || std::fread(image->bytes.data(), 1, e->bytes, p.file) != e->bytes)
++                image.reset();
++            else if (s3tc.load() == 0) decode(*image);
++        }
++        lock.lock();
++        const auto now = std::chrono::steady_clock::now();
++        if (image) {
++            ++p.loaded; p.loaded_bytes += image->bytes.size();
++            p.ready[key] = {std::move(image), now};
++        } else p.asked.erase(key);
++    }
++}
++
++bool open_pack(const std::string& path) {
++    std::FILE* f = std::fopen(path.c_str(), "rb");
++    if (!f) return false;
++    std::uint8_t head[16];
++    auto p = std::make_unique<Pack>();
++    bool ok = std::fread(head, 1, sizeof head, f) == sizeof head && !std::memcmp(head, pack_magic, 8) && get32(head + 8) == pack_version;
++    const std::uint32_t count = ok ? get32(head + 12) : 0;
++    if (count > (1u << 20)) ok = false;
++    if (ok && count) {
++        p->entries.resize(count);
++        ok = std::fread(p->entries.data(), sizeof(Entry), count, f) == count;
++    }
++    std::fclose(f);
++    if (!ok) {
++        std::fprintf(stderr, "hd textures: %s is not a version %u pack\n", path.c_str(), unsigned(pack_version));
++        return false;
++    }
++    // The file is written sorted; a pack that is not would lose lookups, so sort to be sure.
++    std::sort(p->entries.begin(), p->entries.end(), [](const Entry& a, const Entry& b) { return a.key < b.key; });
++    for (const auto& e : p->entries)
++        if (!e.width || !e.height || !e.levels || e.encoding > 2 || e.shift > 3) {
++            std::fprintf(stderr, "hd textures: %s lists an image this build cannot read\n", path.c_str());
++            return false;
++        }
++    p->path = path;
++    pack = p.release();
++    pack->worker = std::thread(work);
++    pack->worker.detach();
++    std::fprintf(stderr, "hd textures: %u images in %s\n", unsigned(count), path.c_str());
++    return true;
++}
++
++bool open_dump(const std::string& path) {
++    auto d = std::make_unique<Dump>();
++    std::FILE* f = std::fopen(path.c_str(), "rb");
++    std::uint64_t good = 0;
++    if (f) {
++        std::fseek(f, 0, SEEK_END);
++        const auto size = static_cast<std::uint64_t>(std::ftell(f));
++        std::uint8_t head[8 + dump_head_bytes];
++        // A record cut short by a power-off ends the list; new records are written over it.
++        while (good + sizeof head <= size && !std::fseek(f, static_cast<long>(good), SEEK_SET) &&
++               std::fread(head, 1, sizeof head, f) == sizeof head && get32(head) == dump_magic) {
++            const std::uint32_t following = get32(head + 4), texels = get32(head + 8 + 40);
++            if (following != dump_head_bytes + texels || good + 8 + following > size) break;
++            d->known.insert(get64(head + 8));
++            good += 8 + following;
++        }
++        std::fclose(f);
++    }
++    d->file = std::fopen(path.c_str(), good ? "r+b" : "wb");
++    if (!d->file) {
++        std::fprintf(stderr, "hd textures: cannot write %s\n", path.c_str());
++        return false;
++    }
++    std::fseek(d->file, static_cast<long>(good), SEEK_SET);
++    d->bytes = good;
++    std::fprintf(stderr, "hd textures: dumping to %s, %zu textures there\n", path.c_str(), d->known.size());
++    dumped = d.release();
++    return true;
++}
++
++void bc_colors(const std::uint8_t* block, std::uint8_t colors[4][4], bool four) {
++    const unsigned c0 = block[0] | (block[1] << 8), c1 = block[2] | (block[3] << 8);
++    auto expand = [](unsigned c, std::uint8_t* out) {
++        const unsigned r = c >> 11, g = (c >> 5) & 63, b = c & 31;
++        out[0] = std::uint8_t((r << 3) | (r >> 2)); out[1] = std::uint8_t((g << 2) | (g >> 4)); out[2] = std::uint8_t((b << 3) | (b >> 2));
++        out[3] = 255;
++    };
++    expand(c0, colors[0]); expand(c1, colors[1]);
++    for (int i = 0; i < 3; ++i) {
++        if (four || c0 > c1) {
++            colors[2][i] = std::uint8_t((2 * colors[0][i] + colors[1][i] + 1) / 3);
++            colors[3][i] = std::uint8_t((colors[0][i] + 2 * colors[1][i] + 1) / 3);
++        } else {
++            colors[2][i] = std::uint8_t((colors[0][i] + colors[1][i]) / 2);
++            colors[3][i] = 0;
++        }
++    }
++    colors[2][3] = 255;
++    colors[3][3] = four || c0 > c1 ? 255 : 0;
++}
++
++} // namespace
++
++std::size_t level_bytes(Encoding encoding, unsigned width, unsigned height) {
++    const std::size_t blocks = std::size_t{(width + 3) / 4} * ((height + 3) / 4);
++    switch (encoding) {
++    case Encoding::bc1: return blocks * 8;
++    case Encoding::bc3: return blocks * 16;
++    default: return std::size_t{width} * height * 4;
++    }
++}
++
++void decode(Image& image) {
++    if (image.encoding == Encoding::rgba8) return;
++    const bool bc3 = image.encoding == Encoding::bc3;
++    std::vector<std::uint8_t> out;
++    std::size_t at = 0;
++    unsigned width = image.width, height = image.height;
++    for (unsigned level = 0; level < image.levels; ++level) {
++        const std::size_t base = out.size();
++        out.resize(base + std::size_t{width} * height * 4);
++        for (unsigned by = 0; by < height; by += 4)
++            for (unsigned bx = 0; bx < width; bx += 4) {
++                const std::uint8_t* block = image.bytes.data() + at;
++                at += bc3 ? 16 : 8;
++                std::uint8_t alpha[8];
++                std::uint64_t alpha_bits = 0;
++                if (bc3) {
++                    alpha[0] = block[0]; alpha[1] = block[1];
++                    for (int i = 2; i < 8; ++i) {
++                        if (alpha[0] > alpha[1]) alpha[i] = std::uint8_t(((8 - i) * alpha[0] + (i - 1) * alpha[1] + 3) / 7);
++                        else if (i < 6) alpha[i] = std::uint8_t(((6 - i) * alpha[0] + (i - 1) * alpha[1] + 2) / 5);
++                        else alpha[i] = i == 6 ? 0 : 255;
++                    }
++                    for (int i = 0; i < 6; ++i) alpha_bits |= std::uint64_t(block[2 + i]) << (8 * i);
++                    block += 8;
++                }
++                std::uint8_t colors[4][4];
++                bc_colors(block, colors, bc3);
++                const std::uint32_t bits = get32(block + 4);
++                for (unsigned y = 0; y < 4 && by + y < height; ++y)
++                    for (unsigned x = 0; x < 4 && bx + x < width; ++x) {
++                        const unsigned texel = y * 4 + x;
++                        std::uint8_t* to = out.data() + base + (std::size_t{by + y} * width + bx + x) * 4;
++                        std::memcpy(to, colors[(bits >> (2 * texel)) & 3], 4);
++                        if (bc3) to[3] = alpha[(alpha_bits >> (3 * texel)) & 7];
++                    }
++            }
++        width = std::max(1u, width / 2); height = std::max(1u, height / 2);
++    }
++    image.bytes = std::move(out);
++    image.encoding = Encoding::rgba8;
++}
++
++void configure(const std::string& folder) {
++    if (pack || dumped) return;
++    const std::string settings = folder + "/settings.ini";
++    std::string pack_path = setting(settings, "hd_textures", 1) ? folder + "/textures.hdpack" : std::string();
++    if (const char* e = std::getenv("GCRT_HD_TEXTURES")) pack_path = !std::strcmp(e, "0") ? std::string() : !std::strcmp(e, "1") ? folder + "/textures.hdpack" : e;
++    std::string dump_path = setting(settings, "texture_dump", 0) ? folder + "/textures.dump" : std::string();
++    if (const char* e = std::getenv("GCRT_TEXTURE_DUMP")) dump_path = !std::strcmp(e, "0") ? std::string() : !std::strcmp(e, "1") ? folder + "/textures.dump" : e;
++    const bool packed = !pack_path.empty() && open_pack(pack_path);
++    const bool dumps = !dump_path.empty() && open_dump(dump_path);
++    dump_on.store(dumps);
++    active.store(packed || dumps);
++}
++
++bool enabled() { return active.load(std::memory_order_relaxed); }
++bool dumping() { return dump_on.load(std::memory_order_relaxed); }
++bool replacing() { return pack != nullptr; }
++
++std::uint64_t key(unsigned format, unsigned width, unsigned height, std::uint64_t texels, std::uint64_t palette) {
++    std::uint64_t k = texels ^ (palette * 0x9e3779b97f4a7c15ull) ^ ((std::uint64_t{format} << 56) | (std::uint64_t{width} << 40) | (std::uint64_t{height} << 24));
++    k ^= k >> 32; k *= 0xd6e8feb86659fd93ull; k ^= k >> 32; k *= 0xd6e8feb86659fd93ull; k ^= k >> 32;
++    return k ? k : 1;
++}
++
++bool listed(std::uint64_t key) { return pack && pack->find(key); }
++
++void request(std::uint64_t key) {
++    if (!pack) return;
++    std::lock_guard<std::mutex> lock(pack->mutex);
++    // Images nobody came for: their textures left the renderer's cache meanwhile.
++    if (!pack->ready.empty()) {
++        const auto now = std::chrono::steady_clock::now();
++        for (auto it = pack->ready.begin(); it != pack->ready.end();)
++            if (now - it->second.since > std::chrono::seconds(4)) { pack->asked.erase(it->first); it = pack->ready.erase(it); } else ++it;
++    }
++    if (!pack->asked.insert(key).second) return;
++    pack->wanted.push_back(key);
++    pack->wake.notify_one();
++}
++
++Fetch fetch(std::uint64_t key, std::shared_ptr<const Image>& image) {
++    if (!pack) return Fetch::absent;
++    std::lock_guard<std::mutex> lock(pack->mutex);
++    const auto it = pack->ready.find(key);
++    if (it != pack->ready.end()) {
++        // Handed over once: the renderer keeps the only copy, on the GPU.
++        image = std::move(it->second.image);
++        pack->ready.erase(it);
++        pack->asked.erase(key);
++        return Fetch::ready;
++    }
++    return pack->asked.count(key) ? Fetch::waiting : Fetch::absent;
++}
++
++bool wants_dump(std::uint64_t key) {
++    return dumped && dumped->file && dumped->bytes < dump_limit && !dumped->known.count(key) && !(pack && pack->find(key));
++}
++
++void dump(const Original& o, const std::uint8_t* rgba, std::size_t bytes) {
++    if (!wants_dump(o.key) || bytes != std::size_t{o.width} * o.height * 4) return;
++    std::uint8_t head[8 + dump_head_bytes] = {};
++    put32(head, dump_magic); put32(head + 4, std::uint32_t(dump_head_bytes + bytes));
++    std::uint8_t* h = head + 8;
++    put64(h, o.key); put16(h + 8, o.width); put16(h + 10, o.height);
++    h[12] = o.format; h[13] = o.levels; h[14] = o.wrap_s; h[15] = o.wrap_t; h[16] = o.min_filter; h[17] = o.magnify;
++    put32(h + 20, o.projection); put32(h + 24, o.blend); put32(h + 28, o.alpha_test); put32(h + 32, o.depth);
++    put32(h + 36, o.generation); put32(h + 40, std::uint32_t(bytes));
++    auto& d = *dumped;
++    if (std::fwrite(head, 1, sizeof head, d.file) != sizeof head || std::fwrite(rgba, 1, bytes, d.file) != bytes) {
++        std::fprintf(stderr, "hd textures: the dump stopped, the card may be full\n");
++        std::fclose(d.file);
++        d.file = nullptr;
++        return;
++    }
++    std::fflush(d.file);
++    d.bytes += sizeof head + bytes;
++    d.known.insert(o.key);
++    if (d.known.size() % 100 == 0) std::fprintf(stderr, "hd textures: %zu textures dumped, %llu MiB\n", d.known.size(), static_cast<unsigned long long>(d.bytes >> 20));
++}
++
++void set_compressed_support(bool supported) {
++    if (s3tc.exchange(supported ? 1 : 0) < 0)
++        std::fprintf(stderr, "hd textures: the driver %s S3TC images%s\n", supported ? "takes" : "lacks", supported ? "" : ", they are decoded first");
++}
++int compressed_support() { return s3tc.load(); }
++
++} // namespace starlet::gx::hd

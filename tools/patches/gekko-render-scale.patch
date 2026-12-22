@@ -1,0 +1,1144 @@
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -14,6 +14,7 @@
+ #include <GLES3/gl31.h>
+ #include <starlet/disc/image.hpp>
+ #include <starlet/gx/gles/hd_textures.hpp>
++#include <starlet/gx/render_scale.hpp>
+ #include <starlet/gx/gles/renderer.hpp>
+ #include <starlet/host/audio_output.hpp>
+ #include <starlet/host/controllers.hpp>
+@@ -58,6 +59,8 @@
+ 
+ namespace gcrt {
+ namespace {
++// Set when the render scale follows what frames cost (settings.ini: render_scale = auto).
++std::unique_ptr<starlet::gx::RenderScaleControl> render_scale_control;
+ // Draws Starlet rejected before submission since the last statistics line (GX thread counts).
+ std::atomic<unsigned long long> rejected_draws{0};
+ 
+@@ -969,6 +972,21 @@
+     limits.direct.guard_band = sg::GuardBand::clip_to_viewport;
+     // Token handlers test single pixels (Sunshine: Mario's visibility marker, the sun's depth).
+     limits.direct.snapshot_scale = 1;
++    // The size the game is drawn at and the texture filter: settings.ini beside the saves and the cache.
++    {
++        const auto slash = cache.find_last_of('/');
++        const sg::RenderScaleSettings picture = sg::render_scale_settings(slash == std::string::npos ? std::string(".") : cache.substr(0, slash));
++        const bool fast = limits.direct.shading == sg::DirectShading::fast;
++        limits.direct.anisotropy = picture.anisotropy;
++        if (fast) limits.render_divisor = picture.divisor;
++        if (fast && picture.start) {
++            limits.render_scale = picture.start; limits.render_scale_least = picture.least; limits.render_scale_most = picture.most;
++            if (picture.automatic()) render_scale_control = std::make_unique<sg::RenderScaleControl>(picture.least, picture.most, picture.start);
++        }
++        const int halves = limits.render_divisor == 2 ? 1 : limits.render_scale ? limits.render_scale : 2;
++        log("%s: drawn at %dx%d (%.1fx%s), anisotropy %d\n", game.title, 640 * halves / 2, game.efb_height * halves / 2, halves / 2.0,
++            render_scale_control ? ", moved between 1.0x and that by what frames cost" : "", picture.anisotropy);
++    }
+     limits.direct.program_cache = cache;
+     limits.direct.program_lists = {cache + "/programs.list"};
+     bool background_shaders = game.background_shaders;
+@@ -1125,6 +1143,37 @@
+             }
+             gx_cpu_ns += thread_cpu_ns() - t;
+         });
++        // The render scale follows what frames cost. A frame is a field that shows new display copies, as
++        // the screen sees them: several copies in a field are one frame, and none are a frame still held.
++        if (render_scale_control) {
++            static std::uint64_t scaled_copies = 0, scaled_at = 0;
++            static unsigned logged = 0;
++            // Measurement (GCRT_RENDER_SCALE_AB=N): the scale alternates between its ends every N fields instead.
++            static const unsigned compare = [] { const char* e = std::getenv("GCRT_RENDER_SCALE_AB"); return e ? unsigned(std::atoi(e)) : 0u; }();
++            if (compare) {
++                if (field % compare == 0) gx_post([high = (field / compare) % 2 == 0] { renderer.set_render_scale(high ? 6 : 2); });
++            } else if (const std::uint64_t copies = gx_stats().display_copies; copies != scaled_copies) {
++                const std::uint64_t at = now_ns();
++                if (scaled_at) {
++                    const int before = render_scale_control->scale();
++                    const int next = render_scale_control->frame((at - scaled_at) / 1e9);
++                    if (next != before) {
++                        gx_post([next] { renderer.set_render_scale(next); });
++                        const auto& change = render_scale_control->last_change();
++                        // A trial has only the frames from before it; its outcome is the next line.
++                        if (++logged > 200) {}
++                        else if (change.after > 0)
++                            log("render scale: %.1fx to %.1fx at field %llu (%s; frames %.1f ms, then %.1f ms)\n", before / 2.0, next / 2.0,
++                                static_cast<unsigned long long>(field), change.why, change.before * 1e3, change.after * 1e3);
++                        else
++                            log("render scale: %.1fx to %.1fx at field %llu (%s; frames %.1f ms)\n", before / 2.0, next / 2.0,
++                                static_cast<unsigned long long>(field), change.why, change.before * 1e3);
++                    }
++                }
++                scaled_copies = copies;
++                scaled_at = at;
++            }
++        }
+         // Frame pacing: fields between new display copies, as the screen shows them.
+         static std::uint64_t paced_copies = 0, paced_field = 0;
+         static unsigned slowest = 0, late = 0, paced = 0;
+--- a/third_party/starlet/include/starlet/gx/gles/direct.hpp
++++ b/third_party/starlet/include/starlet/gx/gles/direct.hpp
+@@ -21,6 +21,9 @@
+     // up to texture_bytes_in_use: evicting them would decode and upload them again every frame.
+     std::size_t texture_bytes = 32 * 1024 * 1024, texture_bytes_in_use = 96 * 1024 * 1024;
+     std::size_t textures = 1024;
++    // Above 1, texture lookups with linear filters take up to this many samples along the steeper axis
++    // where the driver offers it, which keeps surfaces seen at a slant sharp.
++    int anisotropy = 1;
+     std::size_t programs = 256;
+     // Pending segment payload before an implicit submission.
+     std::size_t segment_bytes = 16 * 1024 * 1024;
+@@ -223,8 +226,13 @@
+         std::function<void(std::function<void()>, bool wait)> execute;
+         // The EFB rows below the displayed frame, for draws whose scissor lies there.
+         unsigned strip_framebuffer = 0;
+-        // The framebuffers are 1/divisor of the EFB's size; see GlesLimits::render_divisor.
+-        int divisor = 1;
++        // The framebuffers' size against the EFB's; unset, the EFB's own. With rescales it changes on the GL
++        // thread between segments (GlesLimits::render_scale), and only that thread reads it.
++        const RenderScale* scale = nullptr;
++        bool rescales = false;
++        RenderScale scale_now() const { return scale ? *scale : RenderScale{}; }
++        // Any thread: whether the framebuffers are, or may come to be, of another size than the EFB.
++        bool resized() const { return rescales || !scale_now().one(); }
+         // GL thread, before draws into the strip: runs the clears waiting for it with the strip
+         // bound, so they start its pass. True if it ran any; the strip is then bound and the
+         // scissor, colour and depth masks changed.
+--- a/third_party/starlet/include/starlet/gx/gles/renderer.hpp
++++ b/third_party/starlet/include/starlet/gx/gles/renderer.hpp
+@@ -19,6 +19,11 @@
+     // 2 renders the EFB at half its width and height, with fast shading only. The game's coordinates and
+     // the sizes of EFB and XFB copies stay the console's.
+     int render_divisor = 1;
++    // Nonzero renders the EFB at this many halves of its width and height, from 2 (its own) to 6, with fast
++    // shading and render_divisor 1: draws gain the pixels, the frame shown is taken at that size, and EFB
++    // copies the game samples stay the console's. render_scale_least and render_scale_most, when set, are the
++    // range set_render_scale may move it in while the game runs.
++    int render_scale = 0, render_scale_least = 0, render_scale_most = 0;
+     // The shape the VI output is presented in: 4:3, a game's 16:9 mode, or a port's wider view.
+     int aspect_width = 4, aspect_height = 3;
+     std::size_t texture_bytes = 32 * 1024 * 1024;
+@@ -177,6 +182,11 @@
+     // the same XFB and extent as the last presentation returns false without presenting or
+     // swapping; the previous image stays on screen.
+     bool present_framebuffer(const FramebufferView&, int drawable_width, int drawable_height, bool black = false);
++    // Owner thread, with GlesLimits::render_scale: the draws that follow render at that many halves of the
++    // EFB's size, held to render_scale_least and render_scale_most; what the EFB holds is kept. Returns the
++    // scale then in effect, as render_scale does (2 without GlesLimits::render_scale).
++    int set_render_scale(int halves);
++    int render_scale() const;
+     void wait_until_idle() override;
+     // Swaps the EFB colour for a cleared spare and back, so only the 160x114 and
+     // 80x57 levels and one additive full-screen pass are drawn. Fast-shading
+--- a/third_party/starlet/include/starlet/gx/raster.hpp
++++ b/third_party/starlet/include/starlet/gx/raster.hpp
+@@ -8,13 +8,25 @@
+ inline bool operator==(const RasterRect& a, const RasterRect& b) {
+     return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+ }
+-// An EFB rectangle in render targets of 1/divisor the EFB's size. Each edge rounds down by itself, so
++// The size of the EFB's render targets as num/den of the EFB's own: 1/2 for half of it, 3/2 and 2/1 for more.
++struct RenderScale {
++    int num = 1, den = 1;
++    // In halves of the EFB's size: 2 is the EFB's own.
++    static constexpr RenderScale halves(int h) { return h % 2 ? RenderScale{h, 2} : RenderScale{h / 2, 1}; }
++    constexpr int in_halves() const { return 2 * num / den; }
++    constexpr bool one() const { return num == den; }
++    // The render pixel an EFB coordinate falls in, rounding down.
++    constexpr int operator()(int v) const { const int n = v * num; return (n < 0 ? n - den + 1 : n) / den; }
++};
++constexpr bool operator==(RenderScale a, RenderScale b) { return a.num == b.num && a.den == b.den; }
++constexpr bool operator!=(RenderScale a, RenderScale b) { return !(a == b); }
++// An EFB rectangle in render targets of that scale. Each edge rounds down by itself, so
+ // rectangles that share an edge neither overlap nor leave a gap.
+-inline RasterRect divide_rect(const RasterRect& r, int divisor) {
+-    const auto edge = [divisor](int v) { return (v < 0 ? v - divisor + 1 : v) / divisor; };
+-    const int x = edge(r.x), y = edge(r.y);
+-    return {x, y, edge(r.x + r.width) - x, edge(r.y + r.height) - y};
++inline RasterRect scale_rect(const RasterRect& r, RenderScale scale) {
++    const int x = scale(r.x), y = scale(r.y);
++    return {x, y, scale(r.x + r.width) - x, scale(r.y + r.height) - y};
+ }
++inline RasterRect divide_rect(const RasterRect& r, int divisor) { return scale_rect(r, {1, divisor}); }
+ struct RasterViewport {
+     std::array<float, 6> xf{}; // sx, sy, sz, ox, oy, oz; original depth units.
+     double left = 0, top = 0, width = 0, height = 0;
+diff --git a/third_party/starlet/include/starlet/gx/render_scale.hpp b/third_party/starlet/include/starlet/gx/render_scale.hpp
+new file mode 100644
+--- /dev/null
++++ b/third_party/starlet/include/starlet/gx/render_scale.hpp
+@@ -0,0 +1,66 @@
++#pragma once
++
++#include <string>
++#include <vector>
++
++// The size the EFB is rendered at (GlesLimits::render_scale), as a host setting and as a choice made while the
++// game runs. Scales are in halves of the EFB's width and height: 2 is the console's own size.
++namespace starlet::gx {
++
++struct RenderScaleSettings {
++    // 2 renders at half size (GlesLimits::render_divisor); the three scales are then unused.
++    int divisor = 1;
++    // All zero: the console's size, with the renderer as it is without GlesLimits::render_scale.
++    int start = 0, least = 0, most = 0;
++    // Texture lookups with linear filters take up to this many samples along the steeper axis; 1 for none.
++    int anisotropy = 1;
++    bool automatic() const { return least != most; }
++};
++// From "render_scale", "render_scale_max" and "anisotropy" in folder/settings.ini, each overridden by
++// GCRT_RENDER_SCALE, GCRT_RENDER_SCALE_MAX and GCRT_ANISOTROPY. render_scale is auto (the default: the renderer
++// moves between the console's size and render_scale_max, 1.5 unless set), or 0.5, 1, 1.5, 2, 2.5 or 3.
++// GCRT_RENDER_SCALE_MAX_DEFAULT is a port's limit for its game, used where neither of the others is given.
++RenderScaleSettings render_scale_settings(const std::string& folder);
++
++// Chooses the scale by trial. It cannot see what limits the frame rate, so it changes the scale by a step and
++// compares the time frames take before and after: a higher scale is kept while frames take no longer, and a lower
++// one only when frames get shorter with it. Frames slowed by anything else keep their scale. A starting scale
++// above the least is compared with the one below it first.
++class RenderScaleControl {
++public:
++    struct Tuning {
++        // Frames left out after a change of scale, and frames averaged into one measurement.
++        unsigned settle = 8, window = 24;
++        // A measurement this far over the shortest one at the scale counts as slow; two in a row try a lower scale.
++        double rise = 0.06;
++        // A lower scale is kept when frames get this much shorter; a higher one is given up when they get this much longer.
++        double gain = 0.05, loss = 0.04;
++        // Seconds before the first trial, between a kept scale and the next higher trial, and the most the
++        // wait grows to as higher trials fail one after another.
++        double first_wait = 4, up_wait = 8, longest_up_wait = 120;
++    };
++    RenderScaleControl(int least, int most, int start);
++    RenderScaleControl(int least, int most, int start, const Tuning& tuning);
++    // A frame was shown this many seconds after the one before it. Returns the scale for the frames that follow.
++    int frame(double seconds);
++    int scale() const { return scale_; }
++    // The last change frame() made, for logs: the measurement it compared, in seconds (0 for none).
++    struct Change { int from = 0, to = 0; double before = 0, after = 0; const char* why = ""; };
++    const Change& last_change() const { return change_; }
++
++private:
++    enum class State { steady, trying_down, trying_up, returning };
++    void go(int next, State state, double before, double after, const char* why);
++    Tuning tuning_;
++    int least_, most_, scale_;
++    State state_ = State::steady;
++    std::vector<double> samples_;
++    unsigned skip_ = 0, slow_ = 0;
++    // The scale it started at has yet to be compared with the one below it.
++    bool unproven_ = false;
++    double clock_ = 0, next_up_ = 0, up_wait_ = 0;
++    double shortest_ = 0, before_ = 0;
++    Change change_;
++};
++
++}
+--- a/third_party/starlet/src/gx/CMakeLists.txt
++++ b/third_party/starlet/src/gx/CMakeLists.txt
+@@ -19,6 +19,7 @@
+     draw.cpp
+     direct.cpp
+     fast_shader.cpp
++    render_scale.cpp
+     sync_stats.cpp
+ )
+ add_library(starlet::gx ALIAS starlet_gx)
+--- a/third_party/starlet/src/gx/gles/direct.cpp
++++ b/third_party/starlet/src/gx/gles/direct.cpp
+@@ -1438,7 +1438,7 @@
+         if (own) key |= 1u << 31;
+         for (const auto& entry : samplers) if (entry.first == key) return entry.second;
+         const GLuint name = take(Kind::sampler);
+-        pending.push_back([name, s, fast, shift, own] {
++        pending.push_back([name, s, fast, shift, own, anisotropy = std::max(limits.anisotropy, int(s.anisotropy))] {
+             const bool plain = s.min_filter == TextureMinFilter::nearest || s.min_filter == TextureMinFilter::linear;
+             GLenum minify = min_filter(s.min_filter);
+             if (shift && plain) minify = s.min_filter == TextureMinFilter::linear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST;
+@@ -1446,6 +1446,24 @@
+             glSamplerParameteri(name, GL_TEXTURE_MAG_FILTER, s.linear_magnification ? GL_LINEAR : GL_NEAREST);
+             glSamplerParameteri(name, GL_TEXTURE_WRAP_S, wrap(s.wrap_s));
+             glSamplerParameteri(name, GL_TEXTURE_WRAP_T, wrap(s.wrap_t));
++            if (anisotropy > 1 && s.linear_magnification && (minify == GL_LINEAR || minify == GL_LINEAR_MIPMAP_NEAREST || minify == GL_LINEAR_MIPMAP_LINEAR)) {
++                // GL_EXT_texture_filter_anisotropic: the most the driver takes, 0 without the extension.
++                static const float most = [] {
++                    GLint count = 0;
++                    glGetIntegerv(GL_NUM_EXTENSIONS, &count);
++                    for (GLint i = 0; i < count; ++i) {
++                        const auto* extension = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, GLuint(i)));
++                        if (!extension || std::strcmp(extension, "GL_EXT_texture_filter_anisotropic")) continue;
++                        GLfloat limit = 0;
++                        glGetFloatv(0x84FF, &limit);
++                        std::fprintf(stderr, "anisotropy: the driver takes up to %.0f\n", double(limit));
++                        return float(limit);
++                    }
++                    std::fprintf(stderr, "anisotropy: the driver lacks the filter, textures keep the game's\n");
++                    return 0.0f;
++                }();
++                if (most > 1) glSamplerParameterf(name, 0x84FE, std::min(float(anisotropy), most));
++            }
+             const float first = own ? float(shift) : 0.0f;
+             if (shift && plain) {
+                 glSamplerParameterf(name, GL_TEXTURE_MIN_LOD, first);
+@@ -3074,7 +3092,7 @@
+     }
+     // The strip tile the recorded draws make, if they do.
+     std::optional<StripTile> strip_tile() const {
+-        if (!first_covers || records.empty() || records.size() > 8 || target.divisor != 1 || !target.strip_tile) return {};
++        if (!first_covers || records.empty() || records.size() > 8 || target.resized() || !target.strip_tile) return {};
+         const auto& first = raster_states[states[records[0].state].raster].raster;
+         if (first.scissor.width > EfbLayout::width / 2) return {};
+         const StripTile tile{first.scissor, first.depth_test && first.depth_write};
+@@ -3148,7 +3166,7 @@
+         if (!p) return false;
+         auto setup = expanded ? line_point_setup(state, *p->plan, draw.primitive) : LinePointSetup{};
+         // A line thinner than a rendered pixel would break up.
+-        if (target.divisor > 1) setup.size = std::max(setup.size, float(target.divisor));
++        if (!target.rescales) if (const auto scale = target.scale_now(); scale.den > scale.num) setup.size = std::max(setup.size, float(scale.den) / scale.num);
+         std::uint32_t planned_index;
+         const auto status = plan_state(state, *p, cmpr, planned_index, expanded);
+         if (!status) {
+@@ -3527,11 +3545,11 @@
+         const auto& viewport = lower ? r.strip_viewport : r.viewport;
+         const auto& scissor = lower ? r.strip_scissor : r.scissor;
+         if (fresh || !same(gl.viewport, viewport)) {
+-            const auto v = divide_rect(viewport, target.divisor);
++            const auto v = scale_rect(viewport, target.scale_now());
+             glViewport(v.x + tile_offset, v.y, v.width, v.height); gl.viewport = viewport;
+         }
+         if (fresh || !same(gl.scissor, scissor)) {
+-            const auto v = divide_rect(scissor, target.divisor);
++            const auto v = scale_rect(scissor, target.scale_now());
+             glScissor(v.x + tile_offset, v.y, v.width, v.height); gl.scissor = scissor;
+         }
+         if (fresh || gl.depth_range != r.depth_range) { glDepthRangef(r.depth_range[0], r.depth_range[1]); gl.depth_range = r.depth_range; }
+@@ -3613,10 +3631,18 @@
+             const auto& fog = s.raster.fog;
+             if (p.linked->fog.update(fog.parameters)) glUniform4fv(p.linked->fog.location, 1, fog.parameters.data());
+             if (p.linked->fog_color.update(fog.color)) glUniform3fv(p.linked->fog_color.location, 1, fog.color.data());
+-            // Programs read a table entry every 32 rendered pixels.
+-            const float center = fog.center / target.divisor;
++            // Programs read a table entry every 32 rendered pixels: entry i is the factor (i + 1) * 32 of them
++            // from the center, between the table's samples every 32 EFB pixels (1 at the center itself). Above
++            // the EFB's size the ten entries end short of the frame's edges, and the last holds from there.
++            const RenderScale scale = target.scale_now();
++            const float center = fog.center * scale.num / scale.den;
+             std::array<float, 10> table;
+-            for (int i = 0; i < 10; ++i) table[i] = fog.table[std::min((i + 1) * target.divisor - 1, 9)];
++            for (int i = 0; i < 10; ++i) {
++                const float at = float((i + 1) * scale.den) / scale.num;
++                const int below = int(at);
++                const float a = below ? fog.table[std::min(below - 1, 9)] : 1.0f, b = fog.table[std::min(below, 9)];
++                table[i] = a + (b - a) * (at - below);
++            }
+             if (p.linked->fog_center.update({{center}})) glUniform1f(p.linked->fog_center.location, center);
+             if (p.linked->fog_table.update(table)) glUniform1fv(p.linked->fog_table.location, 10, table.data());
+         }
+--- a/third_party/starlet/src/gx/gles/renderer.cpp
++++ b/third_party/starlet/src/gx/gles/renderer.cpp
+@@ -292,17 +292,31 @@
+     std::thread::id owner = std::this_thread::get_id();
+     GlesLimits limits;
+     const int efb_width = EfbLayout::width, efb_height = limits.efb.height, efb_strip_height = limits.efb.strip_height();
+-    // The EFB's render targets hold one pixel per divisor x divisor EFB pixels.
+-    const int divisor = limits.render_divisor;
+-    const int render_width = efb_width / divisor, render_height = efb_height / divisor, render_strip_height = efb_strip_height / divisor;
++    // The EFB's render targets are scale.num / scale.den of the EFB's size: half of it under
++    // GlesLimits::render_divisor, the EFB's own or more under GlesLimits::render_scale. Under that one
++    // (rescales) the GL thread changes it between frames (resize_gl), and the recording thread goes by
++    // rescales and half_steps alone.
++    const bool rescales = limits.render_scale != 0;
++    const int scale_least = limits.render_scale_least ? limits.render_scale_least : limits.render_scale;
++    const int scale_most = limits.render_scale_most ? limits.render_scale_most : limits.render_scale;
++    // A scale in use has render pixels that are not a whole number of EFB pixels, or the reverse.
++    const bool half_steps = rescales && (scale_least % 2 || scale_most % 2 || scale_least != scale_most);
++    const RenderScale largest = rescales ? RenderScale::halves(scale_most) : RenderScale{1, std::max(limits.render_divisor, 1)};
++    RenderScale scale = rescales ? RenderScale::halves(limits.render_scale) : largest;
++    int render_width = scale(efb_width), render_height = scale(efb_height), render_strip_height = scale(efb_strip_height);
++    // Owner thread: the scale of the draws being recorded, in halves.
++    int recorded_scale = rescales ? limits.render_scale : 2;
+     // Internal shaders address EFB rows from the top, as GX does, through GX_EFB_TOP. Those that fetch
+     // EFB texels (reads_efb) do so by EFB pixel.
+     void define_efb(GlesDrawPipeline& pipeline, bool reads_efb) const {
+         const auto end = pipeline.fragment.find('\n') + 1;
+         pipeline.fragment.insert(end, "#define GX_EFB_TOP " + std::to_string(efb_height - 1) + "\n#define GX_STRIP_TOP " +
+                                           std::to_string(efb_strip_height - 1) + "\n");
+-        if (reads_efb && divisor > 1)
+-            pipeline.fragment.insert(end, "#define texelFetch(image,pixel,lod) texelFetch(image,(pixel)/" + std::to_string(divisor) + ",lod)\n");
++        // Every EFB target is as wide as the frame's, whatever the scale at the time.
++        if (reads_efb && rescales)
++            pipeline.fragment.insert(end, "#define texelFetch(image,pixel,lod) texelFetch(image,(pixel)*textureSize(image,0).x/" + std::to_string(efb_width) + ",lod)\n");
++        else if (reads_efb && scale.den > 1)
++            pipeline.fragment.insert(end, "#define texelFetch(image,pixel,lod) texelFetch(image,(pixel)/" + std::to_string(scale.den) + ",lod)\n");
+     }
+     GLuint link_efb_program(GlesDrawPipeline pipeline, bool reads_efb = true) const {
+         define_efb(pipeline, reads_efb);
+@@ -344,15 +358,16 @@
+         return "const highp vec2 uEfb=vec2(" + std::to_string(width) + ".0," + std::to_string(height) + ".0);\n";
+     }
+     // glReadPixels of the bound EFB target (or a packed copy of it) in EFB pixels.
+-    void read_efb_pixels(int x, int y, int width, int height, std::uint8_t* pixels) const {
+-        if (divisor == 1) { glReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels); return; }
+-        const int left = x / divisor, bottom = y / divisor;
+-        const int columns = (x + width - 1) / divisor - left + 1, rows = (y + height - 1) / divisor - bottom + 1;
++    // packed: the bound target holds only the render pixels of that rectangle, from its corner.
++    void read_efb_pixels(int x, int y, int width, int height, std::uint8_t* pixels, bool packed = false) const {
++        if (scale.one()) { glReadPixels(packed ? 0 : x, packed ? 0 : y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels); return; }
++        const int left = scale(x), bottom = scale(y);
++        const int columns = scale(x + width - 1) - left + 1, rows = scale(y + height - 1) - bottom + 1;
+         std::vector<std::uint8_t> rendered(std::size_t(columns) * rows * 4);
+-        glReadPixels(left, bottom, columns, rows, GL_RGBA, GL_UNSIGNED_BYTE, rendered.data());
++        glReadPixels(packed ? 0 : left, packed ? 0 : bottom, columns, rows, GL_RGBA, GL_UNSIGNED_BYTE, rendered.data());
+         for (int row = 0; row < height; ++row) for (int column = 0; column < width; ++column)
+             std::memcpy(pixels + (std::size_t(row) * width + column) * 4,
+-                        &rendered[(std::size_t((y + row) / divisor - bottom) * columns + (x + column) / divisor - left) * 4], 4);
++                        &rendered[(std::size_t(scale(y + row) - bottom) * columns + scale(x + column) - left) * 4], 4);
+     }
+     // Host bloom targets: the masked quarter-size downsample, its blur, and the
+     // eighth-size blur of that.
+@@ -387,6 +402,8 @@
+     GLuint copy_rgb_program = 0, present_rgb_program = 0, copy_rgb_taps_program = 0;
+     GLint copy_rgb_taps = -1;
+     GLint copy_rgb_geometry = -1, copy_rgb_filter = -1, present_rgb_source = -1, present_rgb_destination = -1;
++    GLuint copy_kept_program = 0, resize_program = 0;  // The XFB at the render scale; the EFB's targets at another scale.
++    GLint copy_kept_rect = -1;
+     bool rgb_xfb() const { return direct && limits.direct.shading == DirectShading::fast; }
+     std::array<GLint,16> clear_colors{};
+     struct Texture {
+@@ -521,7 +538,7 @@
+         glBindFramebuffer(GL_FRAMEBUFFER, strip_framebuffer);
+         glEnable(GL_SCISSOR_TEST); glDisable(GL_DITHER); glDisable(GL_RASTERIZER_DISCARD);
+         for (const auto& c : strip_clears) {
+-            const auto v = divide_rect(c.strip_rectangle, divisor);
++            const auto v = scale_rect(c.strip_rectangle, scale);
+             glScissor(v.x, v.y, v.width, v.height);
+             glColorMask(c.color_write, c.color_write, c.color_write, c.alpha_write); glDepthMask(c.depth_write);
+             const auto& t = c.tile[0];
+@@ -532,7 +549,8 @@
+         gl_check("EFB strip clear");
+     }
+     std::vector<ResidentProgram> resident_programs;
+-    struct Xfb { const std::uint8_t* data; GLuint texture; int width, height; GLuint framebuffer = 0; };
++    // scale: above the EFB's size, the texture holds the frame's render pixels instead of XFB texels.
++    struct Xfb { const std::uint8_t* data; GLuint texture; int width, height; GLuint framebuffer = 0; RenderScale scale; };
+     std::vector<Xfb> xfbs;
+     struct Presented {
+         const std::uint8_t* data; std::uint64_t copies; int width, height; bool black;
+@@ -574,6 +592,9 @@
+         // pixels are mapped (GL thread). Ready while they match.
+         std::atomic<std::uint64_t> requested{0}, published{0};
+         std::uint64_t fenced = 0;  // GL thread: the request the current fence belongs to
++        // The render targets' scale and width when the fenced request was read, and those of pixels.
++        RenderScale fenced_scale, scale;
++        int fenced_width = 0, fenced_height = 0, width = 0;
+         unsigned refs = 0;
+         std::uint64_t writes = 0;
+         bool ready() const { return published.load(std::memory_order_acquire) == requested.load(std::memory_order_acquire); }
+@@ -942,8 +963,9 @@
+         }
+     }
+     void map_depth_readback(DepthReadback& d) {
+-        const auto bytes = std::size_t(render_width) * render_height * 4;
++        const auto bytes = std::size_t(d.fenced_width) * d.fenced_height * 4;
+         d.pixels.resize(bytes);
++        d.scale = d.fenced_scale; d.width = d.fenced_width;
+         glBindBuffer(GL_PIXEL_PACK_BUFFER, d.pack);
+         const void* mapped = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, GLsizeiptr(bytes), GL_MAP_READ_BIT);
+         if (!mapped) throw std::runtime_error("EFB depth readback could not be mapped");
+@@ -1174,6 +1196,8 @@
+         if (copy_rgb_program) glDeleteProgram(copy_rgb_program);
+         if (copy_rgb_taps_program) glDeleteProgram(copy_rgb_taps_program);
+         if (present_rgb_program) glDeleteProgram(present_rgb_program);
++        if (copy_kept_program) glDeleteProgram(copy_kept_program);
++        if (resize_program) glDeleteProgram(resize_program);
+         if (copy_framebuffer) glDeleteFramebuffers(1,&copy_framebuffer);
+         if (merge_framebuffer) glDeleteFramebuffers(1, &merge_framebuffer);
+         if (copy_texture) glDeleteTextures(1,&copy_texture);
+@@ -1212,7 +1236,7 @@
+             if (rgba6 == g.rgba6) return false;
+             g.reinterpret_format(rgba6); return true;
+         }, [&g](const GlesResidentCopy& copy) { sync_stats::Context ctx(sync_stats::context("materialize")); g.flush_copies(); g.execute([&g, &copy] { g.materialize(copy); }, true); },
+-        [&g](std::function<void()> op, bool wait) { g.execute(std::move(op), wait, true); }, strip_framebuffer, divisor,
++        [&g](std::function<void()> op, bool wait) { g.execute(std::move(op), wait, true); }, strip_framebuffer, &g.scale, g.rescales,
+         [&g] { return g.settle_strip(); },
+         [&g](bool strip) { g.render_tile_copies(); g.settle_clear(); if (strip && !g.tiles.empty()) g.settle_strip(); },
+         [&g](const GlesDirect::StripTile& tile) { return g.place_tile(tile); }, [&g](unsigned texture) { g.settle_copy(texture); },
+@@ -1242,8 +1266,12 @@
+             throw std::invalid_argument("invalid GLES presentation shape");
+         if (const int s = limits.direct.snapshot_scale; s && s != 1 && s != 2 && s != 4)
+             throw std::invalid_argument("invalid EFB snapshot scale");
+-        if (divisor != 1 && (divisor != 2 || limits.direct.shading != DirectShading::fast))
++        if (limits.render_divisor != 1 && (limits.render_divisor != 2 || limits.direct.shading != DirectShading::fast))
+             throw std::invalid_argument("the EFB renders at full size, or at half with fast shading");
++        if (rescales && (limits.render_divisor != 1 || limits.direct.shading != DirectShading::fast || scale_least < 2 || scale_most > 6 ||
++                         limits.render_scale < scale_least || limits.render_scale > scale_most ||
++                         (half_steps && (efb_height % 2 || efb_strip_height % 2))))
++            throw std::invalid_argument("the EFB renders above its size at 2 to 6 halves of it, with fast shading");
+         if (!glGetString(GL_VERSION)) throw std::runtime_error("GLES context is not current");
+         context_valid = true;
+         GLint major = 0, minor = 0, attributes = 0, block_bytes = 0;
+@@ -1308,6 +1336,7 @@
+         glGenBuffers(1, &ibo); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+         glGenBuffers(1, &ubo);
+         programs.reserve(limits.programs);
++        if (rescales) scale_programs();
+         gl_check("renderer initialization");
+     }
+     Program& program(const GlesDrawPipeline& pipeline, const DrawPacket& packet) {
+@@ -1421,6 +1450,87 @@
+         attach_color();
+         attach_depth();
+     }
++    // The programs of a render scale above the EFB's size: the XFB taken from the frame's render pixels, and
++    // the EFB's colour and depth drawn into targets of another size. Made with the renderer, so that the
++    // first frame and the first change of scale compile nothing.
++    void scale_programs() {
++        if (resize_program) return;
++        GlesDrawPipeline kept, resize;
++        kept.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
++        kept.fragment = "#version 310 es\nprecision mediump float;\nuniform mediump sampler2D uImage;\n"
++                        "uniform highp vec3 uRect;\nlayout(location=0) out vec4 color;\n" + efb_size_glsl() +
++                        "void main(){\n"
++                        " highp vec2 p=vec2(uRect.x+uRect.z*gl_FragCoord.x,uEfb.y-uRect.y-uRect.z*gl_FragCoord.y)/uEfb;\n"
++                        " color=vec4(texture(uImage,p).rgb,1.0);\n}\n";
++        copy_kept_program = link_internal(kept);
++        glUseProgram(copy_kept_program);
++        glUniform1i(glGetUniformLocation(copy_kept_program, "uImage"), 0);
++        copy_kept_rect = glGetUniformLocation(copy_kept_program, "uRect");
++        resize.vertex = "#version 310 es\nout highp vec2 vAt;\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);vAt=p;}";
++        resize.fragment = "#version 310 es\nprecision highp float;\nuniform highp sampler2D uColor;\nuniform highp sampler2D uDepth;\n"
++                          "in highp vec2 vAt;\nlayout(location=0) out vec4 color;\n"
++                          "void main(){color=texture(uColor,vAt);gl_FragDepth=texture(uDepth,vAt).r;}\n";
++        resize_program = link_internal(resize);
++        glUseProgram(resize_program);
++        glUniform1i(glGetUniformLocation(resize_program, "uColor"), 0);
++        glUniform1i(glGetUniformLocation(resize_program, "uDepth"), 1);
++        stats.shader_compiles += 2;
++        gl_check("render scale programs");
++    }
++    // GL thread, between frames: the EFB's targets at another scale, holding what they held.
++    void resize_gl(RenderScale next) {
++        if (next == scale || offscreen_attached) return;
++        settle_strip();
++        scale_programs();
++        fullscreen_state();
++        glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE); glDepthRangef(0.0f, 1.0f);
++        glBindVertexArray(vao);
++        glUseProgram(resize_program);
++        const auto remake = [&](GLuint target, GLuint& held_color, GLuint& held_depth, int width, int height) {
++            GLuint fresh[2];
++            glGenTextures(2, fresh);
++            glActiveTexture(GL_TEXTURE0);
++            glBindTexture(GL_TEXTURE_2D, fresh[0]); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
++            glBindTexture(GL_TEXTURE_2D, fresh[1]); glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT24, width, height);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
++            GLuint filled = 0;
++            glGenFramebuffers(1, &filled); glBindFramebuffer(GL_FRAMEBUFFER, filled);
++            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fresh[0], 0);
++            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, fresh[1], 0);
++            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
++                throw std::runtime_error("EFB allocation at another render scale failed");
++            glViewport(0, 0, width, height);
++            glBindTexture(GL_TEXTURE_2D, held_color); glBindSampler(0, copy_sampler(true));
++            glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, held_depth); glBindSampler(1, copy_sampler(false));
++            glDrawArrays(GL_TRIANGLES, 0, 3);
++            glBindSampler(1, 0); glActiveTexture(GL_TEXTURE0); glBindSampler(0, 0);
++            glBindFramebuffer(GL_FRAMEBUFFER, target);
++            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fresh[0], 0);
++            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, fresh[1], 0);
++            glDeleteFramebuffers(1, &filled);
++            glDeleteTextures(1, &held_color); glDeleteTextures(1, &held_depth);
++            held_color = fresh[0]; held_depth = fresh[1];
++        };
++        remake(framebuffer, color, depth, next(efb_width), next(efb_height));
++        if (strip_framebuffer) remake(strip_framebuffer, strip_color, strip_depth, next(efb_width), next(efb_strip_height));
++        glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE);
++        // The next offscreen pass and bloom make theirs anew, at the new size.
++        if (offscreen_color) { glDeleteTextures(1, &offscreen_color); glDeleteTextures(1, &offscreen_depth); offscreen_color = offscreen_depth = 0; }
++        if (bloom.scene) {
++            glDeleteTextures(1, &bloom.scene); glDeleteTextures(3, bloom.textures); glDeleteFramebuffers(3, bloom.framebuffers);
++            for (const GLuint program : bloom.programs) if (program) glDeleteProgram(program);
++            bloom = {};
++        }
++        scale = next;
++        render_width = scale(efb_width); render_height = scale(efb_height); render_strip_height = scale(efb_strip_height);
++        attach_color();
++        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++        gl_check("EFB at another render scale");
++    }
+     void begin_offscreen_gl();
+     void bloom_resources();
+     void begin_bloom_gl();
+@@ -1476,8 +1586,10 @@
+     // Fast shading keeps draw-sync snapshots at quarter resolution unless the limits ask
+     // for another; the deferred callbacks peek single pixels and read the nearest sample.
+     // snapshot_efb_exact snapshots are always full resolution.
++    // A snapshot texel is a whole number of render pixels at every scale in use.
++    int exact_snapshot_scale() const { return half_steps ? 2 : largest.den; }
+     int snapshot_scale() const {
+-        if (limits.direct.snapshot_scale) return std::max(limits.direct.snapshot_scale, divisor);
++        if (limits.direct.snapshot_scale) return std::max(limits.direct.snapshot_scale, exact_snapshot_scale());
+         return limits.direct.shading == DirectShading::fast ? 4 : 1;
+     }
+     GLsizeiptr snapshot_bytes(int scale) const {
+@@ -1495,7 +1607,8 @@
+         glBindSampler(0, 0);
+         glGenTextures(1, &copy_texture);
+         glBindTexture(GL_TEXTURE_2D, copy_texture);
+-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, efb_width, efb_height);
++        // It also takes the EFB's targets as they are, at the largest scale in use.
++        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, std::max(efb_width, largest(efb_width)), std::max(efb_height, largest(efb_height)));
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+@@ -1730,7 +1843,7 @@
+             frame = {p.x, 0, p.width, efb_height - p.y};
+             strip = {p.x, efb_strip_height - below, p.width, below};
+         }
+-        const int mx = divisor - 1, my = 2 * divisor - 1;
++        const int mx = rescales ? 1 : largest.den - 1, my = rescales ? 2 : 2 * largest.den - 1;
+         const auto widen = [&](RasterRect r) { return r.width && r.height ? RasterRect{r.x - mx, r.y - my, r.width + 2 * mx, r.height + 2 * my} : r; };
+         return {widen(frame), widen(strip)};
+     }
+@@ -1800,7 +1913,7 @@
+     // By target count, and copy_mode for copies that convert (0: the texel as it is).
+     struct StripProgram { std::uint32_t mode = 0; unsigned count = 0; GLuint name = 0; GLint origins = -1; };
+     std::vector<StripProgram> strip_programs;
+-    bool strip_tile(const TextureCopy& p) const { return p.strip && blit_copy(p) && !p.half_scale && divisor == 1; }
++    bool strip_tile(const TextureCopy& p) const { return p.strip && blit_copy(p) && !p.half_scale && !rescales && largest.one(); }
+     // Whether strip copy p reads what it would have read before the queued strip copies' clears,
+     // so that all of them can be copied first and cleared afterwards.
+     bool strip_run(const TextureCopy& p, std::uint64_t token, std::uint64_t bytes) const {
+@@ -1850,7 +1963,7 @@
+     }
+     // Blits a rectangle of the bound EFB target, its rows from the bottom, to the bound draw framebuffer.
+     void blit_efb(const RasterRect& rectangle, int x0, int y0, int x1, int y1, GLenum filter) const {
+-        const auto r = divide_rect(rectangle, divisor);
++        const auto r = scale_rect(rectangle, scale);
+         glBlitFramebuffer(r.x, r.y, r.x + r.width, r.y + r.height, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, filter);
+     }
+     // A copied texel after its copy format's encoding and decoding, for FORMAT, RGBA6 and LUMINANCE.
+@@ -2323,13 +2436,12 @@
+         return;
+     } else {
+         copy_surface();
+-        const int left = x / divisor, bottom = y / divisor;
+-        pack_efb(copy_framebuffer, left, bottom, (x + width - 1) / divisor - left + 1, (y + height - 1) / divisor - bottom + 1);
+-        x -= left * divisor; y -= bottom * divisor;
++        const int left = scale(x), bottom = scale(y);
++        pack_efb(copy_framebuffer, left, bottom, scale(x + width - 1) - left + 1, scale(y + height - 1) - bottom + 1);
+     }
+     glBindBuffer(GL_PIXEL_PACK_BUFFER,0);glPixelStorei(GL_PACK_ALIGNMENT,1);
+     glPixelStorei(GL_PACK_ROW_LENGTH,0);glPixelStorei(GL_PACK_SKIP_ROWS,0);glPixelStorei(GL_PACK_SKIP_PIXELS,0);
+-    read_efb_pixels(x,y,width,height,pixels);
++    read_efb_pixels(x,y,width,height,pixels,true);
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+     gl_check("native D24 pixel query");
+ }
+@@ -2586,7 +2698,7 @@
+     try {
+         if (!replaces_color && !waited) g.reinterpret_format(operation.rgba6);
+         glBindFramebuffer(GL_FRAMEBUFFER,g.framebuffer);
+-        const auto scissor = [this](const RasterRect& area) { const auto v = divide_rect(area, divisor); glScissor(v.x,v.y,v.width,v.height); };
++        const auto scissor = [this](const RasterRect& area) { const auto v = scale_rect(area, scale); glScissor(v.x,v.y,v.width,v.height); };
+         glViewport(0,0,render_width,render_height); scissor(r);
+         // Mali's r20p0 driver clears under a scissor test with a draw that loads the rest of the pass first.
+         if (whole) glDisable(GL_SCISSOR_TEST); else glEnable(GL_SCISSOR_TEST);
+@@ -2697,7 +2809,7 @@
+                 glUniform4f(program.sampler_lod[i].location,lod[0],lod[1],lod[2],lod[3]);
+         }
+         g.bind_textures(packet);
+-        const auto vp = divide_rect(p.raster.viewport, divisor), sc = divide_rect(p.raster.scissor, divisor);
++        const auto vp = scale_rect(p.raster.viewport, g.scale), sc = scale_rect(p.raster.scissor, g.scale);
+         glViewport(vp.x, vp.y, vp.width, vp.height); glEnable(GL_SCISSOR_TEST); glScissor(sc.x, sc.y, sc.width, sc.height);
+         glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); glDisable(GL_CULL_FACE); glDisable(GL_DITHER);
+         glDisable(GL_STENCIL_TEST); glDisable(GL_RASTERIZER_DISCARD); glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE); glDisable(GL_SAMPLE_COVERAGE);
+@@ -2830,13 +2942,19 @@
+         const bool rgb = g.rgb_xfb();
+         if (rgb) g.rgb_display_programs();
+         const int texels = rgb ? p.width : p.width / 2;
++        // Above the EFB's size the XFB keeps the render pixels, shown with a linear filter. The copy filter
++        // is left out: it would blend each row with rows an EFB pixel away.
++        const RenderScale kept = rgb && g.direct && g.scale.num > g.scale.den ? g.scale : RenderScale{};
+         if (g.direct) {
+-            if (xfb == g.xfbs.end() || xfb->width != texels || xfb->height != p.height) {
++            if (xfb == g.xfbs.end() || xfb->width != texels || xfb->height != p.height || xfb->scale != kept) {
+                 if (xfb != g.xfbs.end()) { glDeleteFramebuffers(1, &xfb->framebuffer); glDeleteTextures(1, &xfb->texture); g.xfbs.erase(xfb); }
+                 Impl::Xfb created{destination, 0, texels, p.height};
++                created.scale = kept;
++                const GLint filter = kept.one() ? GL_NEAREST : GL_LINEAR;
+                 glGenTextures(1, &created.texture); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, created.texture);
+-                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, created.width, created.height);
+-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kept(created.width), kept(created.height));
++                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
++                if (!kept.one()) { glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); }
+                 glGenFramebuffers(1, &created.framebuffer); glBindFramebuffer(GL_FRAMEBUFFER, created.framebuffer);
+                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, created.texture, 0);
+                 g.xfbs.push_back(created); xfb = g.xfbs.end() - 1;
+@@ -2846,17 +2964,23 @@
+             if (xfb != g.xfbs.end()) { glDeleteFramebuffers(1, &xfb->framebuffer); glDeleteTextures(1, &xfb->texture); g.xfbs.erase(xfb); }
+             glBindFramebuffer(GL_FRAMEBUFFER, g.copy_framebuffer);
+         }
+-        glViewport(0, 0, texels, p.height);
++        glViewport(0, 0, kept(texels), kept(p.height));
+         glBindVertexArray(g.vao);
+         glActiveTexture(GL_TEXTURE0);
+         glBindTexture(GL_TEXTURE_2D, g.color);
+-        const bool taps = rgb && p.y == 0 && p.height == efb_height && p.filter[0] == p.filter[2] &&
++        if (!kept.one()) {
++            g.scale_programs();
++            glUseProgram(g.copy_kept_program);
++            glBindSampler(0, g.copy_sampler(false));
++            glUniform3f(g.copy_kept_rect, float(p.x), float(p.y), float(kept.den) / float(kept.num));
++        }
++        const bool taps = kept.one() && rgb && p.y == 0 && p.height == efb_height && p.filter[0] == p.filter[2] &&
+                           p.filter[0] + p.filter[1] + p.filter[2] == 64;
+         if (taps) {
+             glUseProgram(g.copy_rgb_taps_program);
+             glBindSampler(0, g.copy_sampler(true));
+             glUniform3f(g.copy_rgb_taps, float(p.x), 0.0f, float(p.filter[0]) / 32.0f);
+-        } else {
++        } else if (kept.one()) {
+             glUseProgram(rgb ? g.copy_rgb_program : g.copy_program);
+             glBindSampler(0, 0);
+             glUniform4i(rgb ? g.copy_rgb_geometry : g.copy_geometry, p.x, p.y, p.width, p.height);
+@@ -3106,6 +3230,19 @@
+ bool GlesRenderer::resident_in(const void* data, std::size_t bytes) const {
+     const auto* direct = impl_->shared_direct.load(std::memory_order_acquire);
+     return direct && direct->resident_in(data, bytes);
++}
++int GlesRenderer::render_scale() const { return impl_->recorded_scale; }
++int GlesRenderer::set_render_scale(int halves) {
++    auto& g = *impl_;
++    if (!g.rescales) return 2;
++    halves = std::clamp(halves, g.scale_least, g.scale_most);
++    if (halves == g.recorded_scale || g.offscreen_open || g.bloom_open) return g.recorded_scale;
++    g.require_ready();
++    g.recorded_scale = halves;
++    g.execute([&g, next = RenderScale::halves(halves)] {
++        try { g.resize_gl(next); } catch (...) { g.failed = true; throw; }
++    }, false);
++    return halves;
+ }
+ bool GlesRenderer::present_framebuffer(const FramebufferView &f, int width, int height, bool black) {
+     STARLET_GX_TRACE_RENDERER(present_framebuffer, [&](trace::Encoder& e) {
+@@ -3215,7 +3352,7 @@
+ }
+ int GlesRenderer::snapshot_efb_exact(const EfbRegion& requested) {
+     STARLET_GX_TRACE_RENDERER(snapshot, [&](trace::Encoder& e) { e.w.u8(1); trace::put(e.w, requested); });
+-    return STARLET_GX_TRACE_RETURN(impl_->snapshot(requested, impl_->divisor));
++    return STARLET_GX_TRACE_RETURN(impl_->snapshot(requested, impl_->exact_snapshot_scale()));
+ }
+ int GlesRenderer::Impl::snapshot(const EfbRegion& requested, int scale) {
+     auto& g = *this; g.require_ready();
+@@ -3294,7 +3431,7 @@
+             }
+             // Callbacks read single pixels from the readback a frame later, when the pack
+             // has long retired, instead of waiting for it now.
+-            g.pack_efb(snapshot.framebuffer, 0, 0, g.efb_width / scale, g.efb_height / scale, scale / g.divisor, true);
++            g.pack_efb(snapshot.framebuffer, 0, 0, g.efb_width / scale, g.efb_height / scale, std::max(scale * g.scale.num / g.scale.den, 1), true);
+             if (!snapshot.pack) {
+                 glGenBuffers(1, &snapshot.pack); glBindBuffer(GL_PIXEL_PACK_BUFFER, snapshot.pack);
+                 glBufferData(GL_PIXEL_PACK_BUFFER, g.snapshot_bytes(scale), nullptr, GL_STREAM_READ);
+@@ -3589,10 +3726,10 @@
+         try {
+             auto& d = g.depth_readbacks[index];
+             d.fenced = generation;
+-            const auto bytes = GLsizeiptr(g.render_width) * g.render_height * 4;
++            d.fenced_scale = g.scale; d.fenced_width = g.render_width; d.fenced_height = g.render_height;
+             if (!d.pack) {
+                 glGenBuffers(1, &d.pack); glBindBuffer(GL_PIXEL_PACK_BUFFER, d.pack);
+-                glBufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_STREAM_READ);
++                glBufferData(GL_PIXEL_PACK_BUFFER, GLsizeiptr(g.largest(g.efb_width)) * g.largest(g.efb_height) * 4, nullptr, GL_STREAM_READ);
+             }
+             // As read_depth for a live peek, into the pack buffer.
+             g.copy_surface();
+@@ -3616,7 +3753,7 @@
+         return false;
+     const auto& d = g.depth_readbacks[std::size_t(handle)];
+     if (!d.ready()) return false;
+-    value = packed_depth(&d.pixels[(std::size_t((g.efb_height - 1 - y) / g.divisor) * g.render_width + x / g.divisor) * 4]);
++    value = packed_depth(&d.pixels[(std::size_t(d.scale(g.efb_height - 1 - y)) * d.width + d.scale(x)) * 4]);
+     return true;
+ }
+ void GlesRenderer::wait_depth_readback(int handle) {
+diff --git a/third_party/starlet/src/gx/render_scale.cpp b/third_party/starlet/src/gx/render_scale.cpp
+new file mode 100644
+--- /dev/null
++++ b/third_party/starlet/src/gx/render_scale.cpp
+@@ -0,0 +1,136 @@
++#include "starlet/gx/render_scale.hpp"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace starlet::gx {
++namespace {
++// The text after "name =" in a settings file, without the spaces around it; empty without the file or the line.
++std::string setting(const std::string& path, const char* name) {
++    std::string value;
++    std::FILE* f = std::fopen(path.c_str(), "r");
++    if (!f) return value;
++    char line[256];
++    const std::size_t length = std::strlen(name);
++    while (std::fgets(line, sizeof line, f)) {
++        const char* p = line;
++        while (*p == ' ' || *p == '\t') ++p;
++        if (std::strncmp(p, name, length)) continue;
++        p += length;
++        while (*p == ' ' || *p == '\t') ++p;
++        if (*p != '=') continue;
++        ++p;
++        while (*p == ' ' || *p == '\t') ++p;
++        value = p;
++        while (!value.empty() && std::strchr(" \t\r\n", value.back())) value.pop_back();
++    }
++    std::fclose(f);
++    return value;
++}
++std::string chosen(const std::string& settings, const char* name, const char* variable) {
++    if (const char* e = std::getenv(variable); e && *e) return e;
++    return setting(settings, name);
++}
++// A scale written as 1, 1.5 or 2 in halves; 0 when it is not a number.
++int halves(const std::string& text) {
++    char* end = nullptr;
++    const double value = std::strtod(text.c_str(), &end);
++    return end == text.c_str() ? 0 : int(value * 2 + 0.5);
++}
++}
++
++RenderScaleSettings render_scale_settings(const std::string& folder) {
++    const std::string path = folder + "/settings.ini";
++    RenderScaleSettings s;
++    const std::string scale = chosen(path, "render_scale", "GCRT_RENDER_SCALE");
++    const int fixed = halves(scale);
++    if (fixed == 1) s.divisor = 2;
++    else if (fixed > 2) s.start = s.least = s.most = std::min(fixed, 6);
++    else if (fixed == 0 && (scale.empty() || scale == "auto")) {
++        std::string limit = chosen(path, "render_scale_max", "GCRT_RENDER_SCALE_MAX");
++        // The game's own limit, where the port gave one and the player did not.
++        if (const char* e = std::getenv("GCRT_RENDER_SCALE_MAX_DEFAULT"); limit.empty() && e) limit = e;
++        const int most = halves(limit);
++        s.least = 2;
++        s.most = most ? std::clamp(most, 2, 6) : 3;
++        s.start = s.most;
++        if (s.most == 2) s.start = s.least = s.most = 0;
++    }
++    const std::string anisotropy = chosen(path, "anisotropy", "GCRT_ANISOTROPY");
++    s.anisotropy = anisotropy.empty() ? 4 : std::clamp(int(std::strtol(anisotropy.c_str(), nullptr, 10)), 1, 16);
++    return s;
++}
++
++RenderScaleControl::RenderScaleControl(int least, int most, int start) : RenderScaleControl(least, most, start, Tuning{}) {}
++RenderScaleControl::RenderScaleControl(int least, int most, int start, const Tuning& tuning)
++    : tuning_(tuning), least_(least), most_(std::max(most, least)), scale_(std::clamp(start, least, std::max(most, least))),
++      next_up_(tuning.first_wait), up_wait_(tuning.up_wait) { unproven_ = scale_ > least_; }
++
++void RenderScaleControl::go(int next, State state, double before, double after, const char* why) {
++    change_ = {scale_, next, before, after, why};
++    scale_ = next;
++    state_ = state;
++    skip_ = tuning_.settle;
++    slow_ = 0;
++    samples_.clear();
++}
++
++int RenderScaleControl::frame(double seconds) {
++    clock_ += seconds;
++    if (least_ == most_) return scale_;
++    if (skip_) { --skip_; return scale_; }
++    samples_.push_back(seconds);
++    if (samples_.size() < tuning_.window) return scale_;
++    // A frame or two held up by something else (a load, a shader) is left out of the average.
++    std::sort(samples_.begin(), samples_.end());
++    const std::size_t kept = samples_.size() > 4 ? samples_.size() - 2 : samples_.size();
++    double mean = 0;
++    for (std::size_t i = 0; i < kept; ++i) mean += samples_[i];
++    mean /= double(kept);
++    samples_.clear();
++    switch (state_) {
++    case State::steady:
++        if (clock_ < tuning_.first_wait) break;
++        if (shortest_ == 0 || mean < shortest_) shortest_ = mean;
++        slow_ = mean > shortest_ * (1 + tuning_.rise) ? slow_ + 1 : 0;
++        if (unproven_) { unproven_ = false; before_ = mean; go(scale_ - 1, State::trying_down, mean, 0, "checking the first scale"); }
++        else if (scale_ > least_ && slow_ >= 2) { before_ = mean; go(scale_ - 1, State::trying_down, mean, 0, "frames got longer"); }
++        else if (scale_ < most_ && !slow_ && clock_ >= next_up_) { before_ = mean; go(scale_ + 1, State::trying_up, mean, 0, "trying higher"); }
++        break;
++    case State::trying_down:
++        if (mean < before_ * (1 - tuning_.gain)) {
++            // It helped: rendering was what held the frames. Lower still, while that keeps helping.
++            shortest_ = mean;
++            next_up_ = clock_ + up_wait_;
++            if (scale_ > least_) { go(scale_ - 1, State::trying_down, before_, mean, "lower helped"); before_ = mean; }
++            else { state_ = State::steady; change_ = {scale_, scale_, before_, mean, "lower helped"}; }
++        } else {
++            // It did not: something else holds the frames, at any scale.
++            shortest_ = before_;
++            go(scale_ + 1, State::returning, before_, mean, "lower did not help");
++        }
++        break;
++    case State::trying_up:
++        if (mean > before_ * (1 + tuning_.loss)) {
++            up_wait_ = std::min(up_wait_ * 2, tuning_.longest_up_wait);
++            next_up_ = clock_ + up_wait_;
++            shortest_ = before_;
++            go(scale_ - 1, State::returning, before_, mean, "higher cost frames");
++        } else {
++            up_wait_ = tuning_.up_wait;
++            next_up_ = clock_ + up_wait_;
++            shortest_ = mean;
++            state_ = State::steady;
++            change_ = {scale_, scale_, before_, mean, "higher kept"};
++        }
++        break;
++    case State::returning:
++        state_ = State::steady;
++        break;
++    }
++    return scale_;
++}
++
++}
+--- a/third_party/starlet/tests/gx/CMakeLists.txt
++++ b/third_party/starlet/tests/gx/CMakeLists.txt
+@@ -5,7 +5,7 @@
+ endfunction()
+ 
+ foreach(name core vertex vertex_stream line_point transform tev texture texture_copy_resident raster pixel
+-             efb_format depth draw z_texture)
++             efb_format depth draw z_texture render_scale)
+     starlet_gx_test(${name})
+ endforeach()
+ set_tests_properties(starlet_gx_pixel starlet_gx_efb_format PROPERTIES TIMEOUT 60)
+--- a/third_party/starlet/tests/gx/gles/renderer_tests.cpp
++++ b/third_party/starlet/tests/gx/gles/renderer_tests.cpp
+@@ -2732,6 +2732,39 @@
+     check(snapshot >= 0 && fake::pack_required == 640u * 228 * 4, "exact snapshots hold every rendered pixel");
+     renderer.release_snapshots();
+ }
++// GlesLimits::render_scale: draws cover more pixels than the EFB has, and set_render_scale moves the scale
++// within its limits while the game runs.
++void above_console_size() {
++    using Box = std::array<GLint, 4>;
++    GlesLimits limits; limits.render_scale = 3;
++    const auto refused = [&] { try { GlesRenderer renderer(limits); } catch (const std::invalid_argument&) { return true; } return false; };
++    check(refused(), "exact shading renders at the EFB's size only");
++    limits.direct.shading = DirectShading::fast; limits.render_scale = 7;
++    check(refused(), "scales above three times the EFB are refused");
++    limits.render_scale = 3; limits.render_divisor = 2;
++    check(refused(), "a scale and a divisor together are refused");
++    limits.render_divisor = 1; limits.render_scale_least = 2; limits.render_scale_most = 4;
++    GlesRenderer renderer(limits); Fixture f;
++    check(renderer.render_scale() == 3, "the scale starts where the limits say");
++    f.bp(0x20, (342u << 12) | 342u); f.bp(0x21, ((342u + 150) << 12) | (342u + 455));
++    renderer.draw_direct(f.decoder.state(), f.command(), f.memory);
++    renderer.wait_until_idle();
++    const Box viewport = fake::viewport, left = fake::scissor;
++    f.bp(0x20, ((342u + 151) << 12) | 342u); f.bp(0x21, ((342u + 639) << 12) | (342u + 455));
++    renderer.draw_direct(f.decoder.state(), f.command(), f.memory); renderer.wait_until_idle();
++    check(viewport == Box{0, 0, 960, 684} && left == Box{0, 0, 226, 684} && fake::scissor == Box{226, 0, 734, 684},
++          "draws cover one and a half times the pixels, and scissors meeting at an odd column still meet");
++    check(renderer.set_render_scale(9) == 4 && renderer.render_scale() == 4, "a scale past the limits is held to them");
++    f.bp(0x20, (342u << 12) | 342u); f.bp(0x21, ((342u + 455) << 12) | (342u + 639));
++    renderer.draw_direct(f.decoder.state(), f.command(), f.memory); renderer.wait_until_idle();
++    check(fake::viewport == Box{0, 0, 1280, 912}, "draws after a change of scale cover the new size");
++    check(renderer.set_render_scale(1) == 2, "and the EFB's own size is the least");
++    renderer.draw_direct(f.decoder.state(), f.command(), f.memory); renderer.wait_until_idle();
++    check(fake::viewport == Box{0, 0, 640, 456}, "back at the EFB's size");
++    GlesLimits plain; plain.direct.shading = DirectShading::fast;
++    GlesRenderer fixed(plain);
++    check(fixed.set_render_scale(4) == 2 && fixed.render_scale() == 2, "without the limit the scale stays the EFB's");
++}
+ // A depth copy of part of the EFB packs and reads only the rendered pixels under it.
+ void partial_depth_reads() {
+     for (const int divisor : {1, 2}) {
+@@ -3356,7 +3389,7 @@
+         shared_depth_snapshots();
+         snapshot_layout();
+         full_resolution_snapshots();
+-        half_resolution();
++        half_resolution(); above_console_size();
+         partial_depth_reads();
+         exact_snapshots();
+         frames_in_flight(); skipped_frames();
+diff --git a/third_party/starlet/tests/gx/render_scale_tests.cpp b/third_party/starlet/tests/gx/render_scale_tests.cpp
+new file mode 100644
+--- /dev/null
++++ b/third_party/starlet/tests/gx/render_scale_tests.cpp
+@@ -0,0 +1,166 @@
++#include "starlet/gx/raster.hpp"
++#include "starlet/gx/render_scale.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <unistd.h>
++
++using namespace starlet::gx;
++namespace {
++void check(bool value, const std::string& message) { if (!value) throw std::runtime_error(message); }
++
++// A machine whose frames wait for the display, the game's own work and the pixels drawn, whichever is longest.
++struct Machine {
++    double display = 1 / 60.0, game = 0.004, pixels = 0.004;  // pixels: seconds at the console's size
++    std::uint32_t seed = 12345;
++    double frame(int halves) {
++        seed = seed * 1664525u + 1013904223u;
++        const double noise = 1 + (int((seed >> 8) % 2001) - 1000) / 1000.0 * 0.02;  // 2% either way
++        const double drawn = pixels * halves * halves / 4.0;
++        return std::max({display, game, drawn}) * noise;
++    }
++};
++struct Run { double seconds = 0, above = 0, lost = 0; int changes = 0, last = 0; };
++// Runs the control for that long. above: seconds at more than `fits`, the largest scale that costs no frame
++// time. lost: the frame time paid above what `fits` would have cost.
++Run run(RenderScaleControl& control, Machine& machine, double seconds, int fits) {
++    Run r;
++    while (r.seconds < seconds) {
++        const int scale = control.scale();
++        const double took = machine.frame(scale);
++        const double ideal = std::max({machine.display, machine.game, machine.pixels * fits * fits / 4.0});
++        r.seconds += took;
++        if (scale > fits) r.above += took;
++        r.lost += std::max(0.0, took - ideal * 1.02);
++        if (control.frame(took) != scale) ++r.changes;
++    }
++    r.last = control.scale();
++    return r;
++}
++
++void scales() {
++    check(RenderScale::halves(3)(640) == 960 && RenderScale::halves(3)(480) == 720, "one and a half times the EFB");
++    check(RenderScale::halves(4)(640) == 1280 && RenderScale::halves(2).one(), "twice and once the EFB");
++    check(RenderScale{1, 2}(-1) == -1 && RenderScale{3, 2}(-1) == -2 && RenderScale{3, 2}(1) == 1, "edges round down");
++    const RasterRect a = scale_rect({0, 0, 321, 100}, {3, 2}), b = scale_rect({321, 0, 319, 100}, {3, 2});
++    check(a.x == 0 && a.width == 481 && b.x == 481 && b.x + b.width == 960, "neighbours share their scaled edge");
++    check(divide_rect({1, 3, 4, 5}, 2) == RasterRect({0, 1, 2, 3}), "half size as before");
++}
++
++void control() {
++    // Room to spare: the highest scale is reached and kept.
++    {
++        Machine m; m.pixels = 0.004;  // 9 ms at 1.5x, under the display's 16.7
++        RenderScaleControl c(2, 3, 2);
++        const Run r = run(c, m, 60, 3);
++        check(r.last == 3 && r.changes == 1, "a display-bound game goes up once and stays: " + std::to_string(r.changes));
++    }
++    // Starting high with room to spare changes nothing.
++    {
++        Machine m;
++        RenderScaleControl c(2, 3, 3);
++        const Run r = run(c, m, 60, 3);
++        check(r.last == 3 && r.changes == 2, "a first scale that costs nothing is checked once and kept: " + std::to_string(r.changes));
++    }
++    // The pixels are what frames wait for: the scale comes down, and trials above it grow rare.
++    {
++        Machine m; m.pixels = 0.012;  // 27 ms at 1.5x, 12 ms (so the display's 16.7) at 1x
++        RenderScaleControl c(2, 3, 3);
++        const Run first = run(c, m, 20, 2);
++        check(first.last == 2, "a pixel-bound game comes down");
++        check(first.above < 7.0, "and does so within seconds of the first wait: " + std::to_string(first.above));
++        const Run later = run(c, m, 600, 2);
++        check(later.last == 2 && later.above < 600 * 0.02, "later trials above cost under 2% of the time: " + std::to_string(later.above));
++        check(later.lost < 600 * 0.01, "and under 1% of it in frame time: " + std::to_string(later.lost));
++    }
++    // The game's own work is what frames wait for: a lower scale would not help, so the scale stays.
++    {
++        Machine m; m.game = 0.040; m.pixels = 0.006;  // 13.5 ms of pixels at 1.5x under 40 ms of game
++        RenderScaleControl c(2, 3, 3);
++        const Run r = run(c, m, 120, 3);
++        check(r.last == 3 && r.above == 0 && r.changes == 2, "a game-bound scene keeps its scale after the first check: " + std::to_string(r.changes));
++        // A heavier scene of the same kind tries lower once, sees no gain and returns.
++        m.game = 0.050;
++        const Run heavier = run(c, m, 120, 3);
++        check(heavier.last == 3 && heavier.changes == 2, "a slower game-bound scene tries lower once: " + std::to_string(heavier.changes));
++    }
++    // Scenes change: heavy pixels bring it down, light ones let it back within the wait.
++    {
++        Machine m; m.pixels = 0.004;
++        RenderScaleControl c(2, 4, 4);
++        check(run(c, m, 30, 4).last == 4, "light scene at twice the size");
++        m.pixels = 0.009;  // 36 ms at 2x, 20 ms at 1.5x, 9 ms (display-bound) at 1x
++        const Run heavy = run(c, m, 30, 2);
++        check(heavy.last == 2, "heavy scene comes down both steps: " + std::to_string(heavy.last));
++        m.pixels = 0.004;
++        const Run light = run(c, m, 300, 4);
++        check(light.last == 4, "light scene goes back up");
++    }
++    // One scale only: nothing to choose.
++    {
++        Machine m; m.pixels = 0.02;
++        RenderScaleControl c(3, 3, 3);
++        check(run(c, m, 30, 2).changes == 0, "a fixed scale never moves");
++    }
++}
++
++void settings() {
++    char folder[] = "render-scale-XXXXXX";  // In the test's working folder.
++    check(mkdtemp(folder) != nullptr, "temporary folder");
++    const std::string path = std::string(folder) + "/settings.ini";
++    const auto with = [&](const char* text) {
++        std::FILE* f = std::fopen(path.c_str(), "w");
++        check(f != nullptr, "settings file");
++        std::fputs(text, f);
++        std::fclose(f);
++        return render_scale_settings(folder);
++    };
++    unsetenv("GCRT_RENDER_SCALE"); unsetenv("GCRT_RENDER_SCALE_MAX"); unsetenv("GCRT_ANISOTROPY");
++    unsetenv("GCRT_RENDER_SCALE_MAX_DEFAULT");
++    auto s = with("");
++    check(s.divisor == 1 && s.least == 2 && s.most == 3 && s.start == 3 && s.automatic() && s.anisotropy == 4, "defaults: auto up to 1.5x");
++    s = with("render_scale = 1\nanisotropy = 1\n");
++    check(s.divisor == 1 && !s.start && !s.least && !s.most && s.anisotropy == 1, "1 is the console's size, untouched");
++    s = with("render_scale = 2\n");
++    check(s.start == 4 && s.least == 4 && s.most == 4 && !s.automatic(), "a fixed scale");
++    s = with("render_scale=0.5\n");
++    check(s.divisor == 2 && !s.start, "half size");
++    s = with("render_scale = auto\nrender_scale_max = 2\n");
++    check(s.least == 2 && s.most == 4 && s.start == 4, "auto up to 2x");
++    s = with("render_scale = auto\nrender_scale_max = 1\n");
++    check(!s.start && !s.automatic(), "auto with nothing above the console's size");
++    setenv("GCRT_RENDER_SCALE_MAX_DEFAULT", "2", 1);
++    s = with("");
++    check(s.least == 2 && s.most == 4 && s.start == 4, "a port's limit for its game");
++    s = with("render_scale_max = 1.5\n");
++    check(s.most == 3 && s.start == 3, "the player's limit comes before the port's");
++    s = with("render_scale = 1\n");
++    check(!s.start && !s.automatic(), "and a fixed scale before both");
++    unsetenv("GCRT_RENDER_SCALE_MAX_DEFAULT");
++    setenv("GCRT_RENDER_SCALE", "1.5", 1);
++    s = with("render_scale = 1\n");
++    check(s.start == 3 && s.least == 3 && s.most == 3, "the environment overrides the file");
++    unsetenv("GCRT_RENDER_SCALE");
++    std::remove(path.c_str());
++    rmdir(folder);
++}
++}
++
++int main() {
++    try {
++        scales();
++        control();
++        settings();
++        std::cout << "render scale tests passed\n";
++        return 0;
++    } catch (const std::exception& e) {
++        std::cerr << "render scale test failed: " << e.what() << "\n";
++        return 1;
++    }
++}

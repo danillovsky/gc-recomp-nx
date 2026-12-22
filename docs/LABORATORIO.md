@@ -59,6 +59,121 @@ GAZE69_KEYS=ProdKeys/prod.keys GAZE69_DISC="caminho/do/jogo.rvz" bash tools/buil
 
 O primeiro comando usa clang, o `ld.lld` e o `llvm-ar` do pacote Zig e o sysroot do devkitPro (libnx, SDL2, EGL/GLES do mesa), e gera o NRO com a capa `build/switch-sd/icon.jpg` (256×256). O segundo compila o nx-hbloader apontado para `sdmc:/switch/azkaban-nx/azkaban-nx.nro`, gera o NSP *forwarder* com o hacBrewPack e as chaves do próprio console, e monta `build/switch-package/`: a pasta `switch/` para a raiz do cartão, o `.nsp` para instalar e um `LEIA-ME.txt`. As ferramentas ficam em `.tools/`: `bin/{elf2nso,npdmtool}` compiladas do switch-tools com `lz4.c` 1.10.0, `nx-hbloader` (switchbrew) e `hacBrewPack` (espelho `rlaphoenix/hacBrewPack` do repositório original de The-4n). O teste no console ainda não foi feito.
 
+## Segundo port: Chamber NX (`GHSE69`)
+
+*Harry Potter and the Chamber of Secrets* (`GHSE69`, EUA, revisão 0) é o segundo jogo. Ele usa o mesmo gekko-recomp com os mesmos patches, mais um:
+
+- [gekko-ghse69-gather-reset.patch](../tools/patches/gekko-ghse69-gather-reset.patch): uma escrita no registrador WPAR (`mtspr 921`) zera o buffer aberto do *write-gather pipe*, como no console. O jogo monta cada display list duas vezes, chama `GXResetWriteGatherPipe` antes de cada passada e compara os dois tamanhos; sem o zeramento, os bytes que sobravam no buffer faziam os tamanhos diferirem em 32 bytes, e o jogo parava no laço `**LOCKUP**` de `80006e68`, depois do primeiro quadro.
+
+O resto veio pronto: a descoberta automática acha as 7.714 funções do executável (as duas regiões de código sem função são stubs que nada referencia, por isso [tools/ghse69.cfg](../tools/ghse69.cfg) não tem diretivas), e o microcódigo de áudio (`64bc6168`) é o "early AX" que o Starlet já atende.
+
+O port fica em [ports/ghse69](../ports/ghse69): um `main.cpp` que só descreve o jogo, o `port.env` com os nomes e o ID do título, e os arquivos do cartão em `switch/`. O runner comum está em [ports/common](../ports/common) (`port.cpp` é o runner do `GAZE69` com os nomes do jogo como parâmetro; `port.cmake` é o build). A camada do Switch e o arquivo de toolchain ainda são os de `ports/gaze69`, usados no lugar.
+
+```sh
+.tools/python/bin/cmake -S ports/ghse69 -B build/chamber-nx -DCMAKE_BUILD_TYPE=Release -DSTARLET_GLES_INCLUDE_DIR="$PWD/.tools/khronos/include" -DSTARLET_GLES_LIBRARY="$PWD/.tools/angle/libGLESv2.dylib" -DSDL2_INCLUDE_DIR="$PWD/.tools/sdl2/include/SDL2" -DSDL2_LIBRARY="$PWD/.tools/sdl2/lib/libSDL2-2.0.dylib"
+.tools/python/bin/cmake --build build/chamber-nx --target chamber-nx --parallel 8
+PORT_DISC="caminho/do/jogo.iso" bash tools/run_port.sh ghse69 --windowed
+bash tools/build_switch_port.sh ghse69
+PORT_KEYS=ProdKeys/prod.keys PORT_DISC="caminho/do/jogo.iso" bash tools/build_switch_port_nsp.sh ghse69
+```
+
+`tools/run_port.sh` guarda os saves e o cache de tradução em `build/run-ghse69/`. O build do Switch sai em `build/ghse69/`: o NRO em `switch-sd/switch/chamber-nx/` (já conferido por `tools/verify_switch.py`) e o pacote do cartão em `switch-package/`. No cartão tudo fica em `sdmc:/switch/chamber-nx/`, e as chaves do `settings.ini` são as mesmas do Azkaban NX. A capa do NRO e do NSP é `build/ghse69/icon.jpg` (256×256), fornecida pelo usuário e fora do repositório. A imagem NKit do disco é lida direto, sem expandir.
+
+**Imagem 16:9.** O jogo monta toda vista numa função (`80037624`): do campo de visão vertical e da proporção da vista (4/3 no jogo) ele tira o meio-ângulo horizontal, `atan2(proporção, 1/tan(fov/2))`, e desses ângulos saem a projeção e o teste do que está fora da tela. Só alargar a projeção no renderizador mostra as faixas laterais que o jogo já descartou, e objetos perto das bordas somem. O port ([ports/ghse69/main.cpp](../ports/ghse69/main.cpp), `wide_camera`) troca o `1` dessa fórmula (`801e25bc`, lido só por essa função) por 3/4 depois de conferir quatro palavras de código da revisão 0; o jogo passa a desenhar e a descartar para a tela larga, com a mesma altura. `wide_camera = 0` no `settings.ini` volta ao alargamento do renderizador. Para medir no Mac, `GHSE69_CAMERA=1` grava a proporção e os ângulos da vista a cada 5 s, e `GHSE69_CAMERA=ab` alterna os dois métodos a cada 2 s, para comparar capturas da mesma cena (`GCRT_WINDOW_SIZE=1280x720`, `--capture-every 30`; a imagem "pula" a cada troca).
+
+No Mac, com `--input "32:start,32.3:-,40:a,40.3:-,…"` (Start no título e A a cada 8–10 s), o jogo passa pelos avisos legais, pelo título, pelo menu, pelo carregamento e pela cena d'A Toca e chega ao controle do Harry perto de 190 s.
+
+## Texturas em alta resolução
+
+Vale para todos os ports: o renderizador troca as texturas do jogo pelas imagens de um pacote, `textures.hdpack`, que fica na pasta do jogo (ao lado do NRO no cartão, `build/run-<id>/` no Mac; no Azkaban NX do Mac, `build/run/`). O pacote é feito no Mac; o console só lê e desenha.
+
+- [gekko-hd-textures.patch](../tools/patches/gekko-hd-textures.patch): o módulo `starlet::gx::hd` (`hd_textures.hpp`/`.cpp`) e os pontos de `direct.cpp` e do frontend que o usam. É um patch à parte, aplicado depois dos outros: `git -C .tools/gekko-experiment apply ../../tools/patches/gekko-hd-textures.patch`.
+- [tools/hd-textures](../tools/hd-textures): `hdpack`, a ferramenta que amplia as texturas e monta o pacote (macOS 26 ou mais novo; `bash tools/hd-textures/build.sh`).
+- `ports/<id>/textures.rules`: as texturas que cada jogo pede em 4x.
+
+**Como o jogo acha a imagem.** A chave de cada textura é um hash do seu conteúdo: formato, tamanho, os bytes do nível 0 como estão na memória do jogo e a paleta. Não depende do endereço nem do arquivo de onde veio, então a mesma textura é reconhecida em qualquer fase e em qualquer build. O pacote tem um índice ordenado por chave e, depois, as imagens. O jogo desenha primeiro com a textura original; uma thread lê a imagem do pacote e, quando ela chega, o renderizador troca. Texturas que o jogo reescreve (vídeos, cópias da tela) não entram.
+
+**O que o pacote guarda.** Cada imagem tem a ampliação nos níveis de cima e **a textura original no nível `shift`** (1 para 2x, 2 para 4x); abaixo dela, as reduções. O amostrador ganha a faixa de LOD correspondente: onde o jogo mostra a textura do tamanho original ou menor, o resultado é o de antes; a ampliação só aparece onde os texels são maiores que os pixels. As imagens são BC1 (opacas) ou BC3 (com alfa), que o driver do Switch e o ANGLE do Mac aceitam (`GL_EXT_texture_compression_s3tc`, conferido na primeira imagem; sem a extensão, o runtime descomprime para RGBA8). O CMPR do GameCube já é o mesmo esquema de blocos do BC1.
+
+**Como as imagens são feitas.** `hdpack` usa o ampliador de super-resolução do macOS (`VTSuperResolutionScaler`, 4x; o 2x é o 4x reduzido à metade), com uma borda copiada conforme o modo de repetição da textura, para as emendas continuarem fechando. O alfa é ampliado em separado, e a cor média de cada vizinhança da ampliação é corrigida para a da original, para o ampliador não mudar cor nem brilho.
+
+**Fatores.** A ordenação automática usa o estado de desenho gravado junto com cada textura:
+
+| Classe | Como é reconhecida | Fator |
+|---|---|---|
+| `ui` | projeção ortográfica | 4x (as que enchem a tela ficam como estão) |
+| `world` | o resto: paredes, pisos, roupas, objetos | 2x |
+| `cutout` | teste de alfa com transparência: vegetação, grades | 2x |
+| `effect` | mistura aditiva ou formato de intensidade: partículas, brilhos | 2x; as menores que 32 px e as maiores que 128 px ficam como estão |
+| `distant` | sem teste nem escrita de profundidade: céu | 2x; acima de 256 px ficam como estão |
+
+Rostos, livros, quadros e placas não se distinguem pelo estado de desenho: vão em `ports/<id>/textures.rules`, uma chave por linha com o fator 4. Lightmaps não são ampliados: a tabela não dá fator para eles, e as texturas grandes desenhadas com mistura (sombras, filmes) caem em `effect` e ficam como estão. Texturas lisas, menores que 8 px ou do tamanho da tela ficam de fora, e nenhuma imagem passa de 1024 px.
+
+**Passo a passo.**
+
+```sh
+# 1. Coletar: o jogo grava cada textura estável que desenha, com o estado de desenho.
+GCRT_TEXTURE_DUMP="$PWD/build/ghse69/textures/play.dump" GCRT_HD_TEXTURES=0 PORT_DISC="caminho/do/jogo.iso" bash tools/run_port.sh ghse69 --windowed
+# 2. Olhar: lista, folha de contato numerada e comparação de uma textura (original | bilinear | ampliada).
+build/hd-textures/hdpack list build/ghse69/textures/play.dump
+build/hd-textures/hdpack sheet folha.png --class world build/ghse69/textures/play.dump
+build/hd-textures/hdpack view CHAVE comparacao.png --rules ports/ghse69/textures.rules build/ghse69/textures/play.dump
+# 3. Montar: aceita vários despejos; --cache guarda as ampliações entre execuções.
+build/hd-textures/hdpack build build/ghse69/textures/textures.hdpack --rules ports/ghse69/textures.rules --cache build/ghse69/textures/cache --report build/ghse69/textures/report.txt build/ghse69/textures/*.dump
+# 4. Usar: na pasta do jogo, ou por variável.
+GCRT_HD_TEXTURES="$PWD/build/ghse69/textures/textures.hdpack" PORT_DISC="caminho/do/jogo.iso" bash tools/run_port.sh ghse69 --windowed
+```
+
+No cartão, as mesmas opções ficam no `settings.ini`: `hd_textures = 0` ignora o pacote e `texture_dump = 1` grava `textures.dump` na pasta do jogo (só as texturas que o pacote ainda não tem). `GCRT_HD_TEXTURES_AB=N` alterna a cada N quadros entre a ampliação e os texels originais, para comparar na mesma cena. O log tem linhas `hd textures:` com o pacote lido, o que foi despejado e quantas imagens foram usadas.
+
+**Limites.** O jogo continua desenhando na resolução do GameCube e a tela amplia o quadro pronto, então a textura maior só rende onde ela aparece ampliada (perto da câmera, rostos em cena, menus com arte pequena). O pacote só cobre o que foi visto em jogo durante a coleta. Pacotes e despejos são derivados do disco e ficam fora do Git, em `build/`.
+
+## Resolução interna e filtro anisotrópico
+
+Vale para todos os ports: o renderizador desenha o EFB maior do que o do console e escolhe a escala enquanto o jogo roda. É o que dá ganho visível de nitidez; as texturas ampliadas passam a aparecer em mais lugares porque o jogo pede níveis maiores.
+
+- [gekko-render-scale.patch](../tools/patches/gekko-render-scale.patch): aplicado depois do `gekko-hd-textures.patch`: `git -C .tools/gekko-experiment apply ../../tools/patches/gekko-render-scale.patch`. Mexe em `renderer.cpp`, `direct.cpp`, `raster.hpp`, nos limites do renderizador e no frontend, e traz `render_scale.hpp`/`.cpp` com as configurações e o controlador.
+- `ports/common/switch/IMAGEM.txt`: o guia que vai no pacote do cartão.
+
+**Escala.** `GlesLimits::render_scale` é dada em meios do tamanho do EFB: 2 é 640x480, 3 é 960x720, 4 é 1280x960, até 6. Com ela em zero o renderizador fica como era, inclusive nos shaders internos. O divisor antigo (`render_divisor = 2`, metade da resolução) virou o caso 1/2 da mesma escala (`RenderScale{num, den}` em `raster.hpp`).
+
+**O que acompanha a escala.** Os alvos do EFB (cor, profundidade e a faixa abaixo do quadro), o viewport e o scissor de cada draw, as limpezas, a tabela de névoa por coluna e o XFB: acima de 1x ele guarda os pixels renderizados em vez de 640x480 e é mostrado com filtro linear. O filtro vertical da cópia para o XFB é deixado de fora nesse caso, porque borraria linhas do tamanho de um pixel do EFB.
+
+**O que fica no tamanho do console.** As cópias do EFB para texturas (reflexos, sombras, efeitos de tela) e as leituras de pixel do jogo: os shaders que leem o EFB por pixel do console convertem a coordenada pela largura da textura. Com a escala acima de 1x os tiles da faixa são copiados pelo caminho geral, como já acontecia com o divisor.
+
+**Troca durante o jogo.** `GlesRenderer::set_render_scale` enfileira a troca entre quadros: a thread GL cria alvos do tamanho novo, desenha neles a cor e a profundidade que os antigos tinham e segue. Não há recompilação de shader nem perda do quadro.
+
+**Ajuste automático.** `RenderScaleControl` não tem como saber se quem limita os quadros é a CPU ou a GPU, então decide por tentativa, medindo o intervalo entre quadros exibidos (média de 24 quadros, 8 descartados depois de cada troca):
+
+| Situação | O que faz |
+|---|---|
+| Escala inicial acima do mínimo | compara uma vez com o degrau de baixo |
+| Passou o tempo de espera e os quadros estão estáveis | sobe um degrau; mantém se os quadros não ficarem 4% mais longos, senão volta e dobra a espera (8 s até 120 s) |
+| Dois intervalos seguidos 6% acima do menor já visto na escala | desce um degrau; mantém se os quadros ficarem 5% mais curtos (e tenta descer de novo), senão volta e aceita o ritmo novo |
+
+Uma cena limitada pela CPU não perde resolução: descer não encurta os quadros e o controlador volta. Uma cena limitada pela GPU desce até onde descer ainda ajuda.
+
+**Configuração.** No `settings.ini` da pasta do jogo, ou pelas variáveis de ambiente no Mac:
+
+| Chave | Variável | Valores |
+|---|---|---|
+| `render_scale` | `GCRT_RENDER_SCALE` | `auto` (padrão), `0.5`, `1`, `1.5`, `2`, `2.5`, `3` |
+| `render_scale_max` | `GCRT_RENDER_SCALE_MAX` | teto do `auto`; padrão `1.5` |
+| `anisotropy` | `GCRT_ANISOTROPY` | `1` (desligado) a `16`; padrão `4` |
+
+`GCRT_RENDER_SCALE_AB=N`, com `auto`, alterna entre 1x e o teto a cada N campos em vez de usar o controlador: serve para comparar a mesma cena nas duas escalas e para exercitar a troca.
+
+**Filtro anisotrópico.** Aplicado aos amostradores com filtro linear quando o driver oferece `GL_EXT_texture_filter_anisotropic`; o log diz o que o driver aceita (`anisotropy: the driver takes up to N`) ou que a extensão falta. O ANGLE do Mac aceita até 16.
+
+**Limites.**
+
+- No Mac os gráficos são desenhados na CPU (SwiftShader): mais pixels sempre custam quadros, e o controlador volta para 1x. O Mac confere a imagem e a lógica; o desempenho só o Switch mostra.
+- A névoa com ajuste por coluna usa uma tabela de 10 entradas a cada 32 pixels renderizados. Acima de 1x ela não alcança as bordas do quadro e a última entrada vale dali em diante.
+- Com `auto`, as leituras de pixel por snapshot ficam na metade da resolução do console (um texel de snapshot precisa cobrir um número inteiro de pixels em todas as escalas).
+- Menus e textos em 2D continuam esticados no 16:9; só ganham bordas mais limpas.
+
+**Testes.** `starlet_gx_render_scale` cobre a escala, a leitura das configurações e o controlador contra uma máquina simulada (limitada pela tela, pela GPU e pela CPU). `starlet_gx_gles_renderer` ganhou `above_console_size`, com o GL simulado. Esse segundo só compila com `-DSTARLET_GLES_INCLUDE_DIR=.tools/khronos/include`, e na árvore com os patches precisa de três funções GL vazias que o simulador não tem (`glFinish`, `glGetFloatv`, `glCompressedTexSubImage2D`).
+
 ## Switch Transfer (Mac ↔ Switch pelo USB)
 
 [tools/switch-transfer](../tools/switch-transfer) é um app nativo do Mac (SwiftUI) que fala MTP direto pelo framework `IOUSBHost`, sem bibliotecas externas, com o DBI do Switch em "Run MTP responder". Ele tem duas abas:
@@ -73,6 +188,19 @@ bash tools/switch-transfer/build.sh
 ```
 
 O app fica em `build/switch-transfer/` e uma cópia em `Azkaban NX/`. A leitura foi testada com o DBI do usuário (8 armazenamentos e a raiz do cartão). Envio, download, renomear, apagar e instalação ainda não foram testados no console.
+
+Para um port qualquer há o `nx-port`, de linha de comando, com a pasta do port em `sdmc:/switch/` como parâmetro:
+
+```sh
+bash tools/switch-transfer/debug/build_port.sh
+build/switch-debug/nx-port ls chamber-nx
+build/switch-debug/nx-port put chamber-nx build/ghse69/card-back ARQUIVO...
+build/switch-debug/nx-port log chamber-nx build/ghse69/card-log
+build/switch-debug/nx-port install ARQUIVO.nsp
+build/switch-debug/nx-port installed chamber
+```
+
+`ls` mostra o espaço livre e a pasta; `put` cria a pasta quando falta, envia cada arquivo (substitui nomes iguais) e baixa de volta para conferir o SHA-256; `log` baixa os `.txt` da pasta e os dois relatórios de erro mais novos do Atmosphere. `install` envia um NSP ao "SD Card install" do DBI, que o instala, e `installed` lista as entradas de "Installed games" que contêm o texto. O envio, a volta e a instalação foram testados no console com o pacote do `GHSE69`.
 
 ## Diagnóstico do runtime
 
@@ -90,6 +218,7 @@ Para repetir o experimento de host, mantenha o checkout fixado do gekko-recomp i
 git -C .tools/gekko-recomp worktree add --detach ../gekko-experiment d9e63cca2619129923ce924ae2c09bbf01cb3bf2
 git -C .tools/gekko-experiment submodule update --init --recursive --depth 1
 git -C .tools/gekko-experiment apply "$PWD/tools/patches/gekko-gaze69-host-experiment.patch"
+git -C .tools/gekko-experiment apply "$PWD/tools/patches/gekko-ghse69-gather-reset.patch"
 .tools/python/bin/cmake -S .tools/gekko-experiment -B build/gekko-experiment -DCMAKE_BUILD_TYPE=Release -DGC_TESTS=OFF -DGC_FRONTEND=OFF -DSTARLET_GLES=OFF
 .tools/python/bin/cmake --build build/gekko-experiment --target gc-headless-gcbe --parallel 6
 .tools/gekko-build/gcbe --disc "caminho/do/jogo.rvz" --config tools/gaze69.cfg --virtual-time --out build/gaze69-triage/with-extra-function.gcbe

@@ -1,0 +1,45 @@
+Texturas em alta resolução
+==========================
+
+O arquivo textures.hdpack, na pasta do jogo (ao lado do .nro), traz imagens
+ampliadas das texturas do jogo. O jogo abre com as texturas originais, lê as
+ampliadas do cartão enquanto desenha e troca cada uma assim que ela chega.
+Nada precisa ser instalado: basta o arquivo estar na pasta.
+
+O que muda na imagem
+--------------------
+Uma textura ampliada só aparece mais nítida onde o jogo a mostra maior do que
+ela é: paredes e pisos perto da câmera, rostos nas cenas, livros, placas e
+quadros vistos de perto. De longe, a imagem é a mesma de antes, porque cada
+pacote guarda a textura original como um dos seus níveis.
+
+As texturas não mudam a resolução em que o jogo desenha. Quem muda é a
+resolução interna (IMAGEM.txt): com ela acima de 1x, as texturas ampliadas
+aparecem em mais lugares, porque o jogo passa a pedir os níveis maiores.
+
+Ligar e desligar
+----------------
+Crie ou edite settings.ini na pasta do jogo:
+
+    hd_textures = 0      ignora o pacote (texturas originais)
+    hd_textures = 1      usa o pacote (padrão quando o arquivo existe)
+
+Apagar ou renomear textures.hdpack tem o mesmo efeito de hd_textures = 0.
+
+Cobrir mais áreas do jogo
+-------------------------
+O pacote só tem as texturas que já foram vistas em jogo. Para incluir as de
+outras fases:
+
+1. Ponha no settings.ini:
+
+       texture_dump = 1
+
+2. Jogue as áreas que faltam. O jogo grava as texturas novas em
+   textures.dump, na mesma pasta. Texturas que já estão no pacote não são
+   gravadas de novo. O arquivo cresce uns 60 KB por textura.
+3. Traga o textures.dump para o Mac e refaça o pacote com
+   tools/hd-textures (docs/LABORATORIO.md, "Texturas em alta resolução").
+4. Volte texture_dump para 0: a gravação custa tempo de cartão durante o jogo.
+
+O log.txt registra o que aconteceu, em linhas que começam com "hd textures:".
