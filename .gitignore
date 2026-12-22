@@ -1,0 +1,25 @@
+/.tools/
+/build/
+/extracted/
+/generated/
+/assets-original/
+*.7z
+*.zip
+*.iso
+*.rvz
+*.gcm
+*.gcz
+*.wbfs
+*.dol
+*.rel
+*.elf
+*.nro
+*.nacp
+*.nsp
+*.rar
+.DS_Store
+*.keys
+/ProdKeys/
+/conf/
+/Azkaban NX/
+/docs/LOCAL.md

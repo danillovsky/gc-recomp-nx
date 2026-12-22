@@ -1,0 +1,27 @@
+Azkaban NX — Harry Potter and the Prisoner of Azkaban (GameCube GAZE69, rev. 0) em ARM64 no Switch 1
+
+Requisitos: Switch 1 com Atmosphere, sigpatches e um instalador de NSP (DBI, Goldleaf ou Tinfoil).
+
+1. Copie a pasta "switch" para a raiz do cartao SD (junte com a pasta switch que ja existe).
+   Ela deve ficar assim: sdmc:/switch/azkaban-nx/
+      azkaban-nx.nro    o jogo (codigo traduzido de PowerPC para ARM64 + runtime)
+      gaze69.cfg        funcoes que a traducao precisa
+      controls.ini      mapeamento dos controles (pode editar)
+      *.rvz/.iso/.gcm   a imagem do disco GAZE69 (a sua copia)
+2. Instale o arquivo .nsp com o instalador. Ele cria o icone "Harry Potter and the Prisoner of
+   Azkaban" no menu do Switch, que abre o azkaban-nx.nro.
+   (Sem instalar, tambem da para abrir o azkaban-nx.nro pelo Homebrew Menu, de preferencia
+   segurando R ao abrir um jogo, para ter a memoria completa.)
+3. Na primeira abertura o jogo traduz o codigo do disco (barra de progresso) e grava o resultado
+   em cache/. As aberturas seguintes comecam direto.
+
+Controles padrao (pela letra impressa no botao): A, B, X, Y do GameCube = A, B, X, Y do Switch; Start = +; Z = R;
+L = ZL (ou L); R = ZR; analogico esquerdo = analogico; analogico direito = C-stick; direcional.
+
+Imagem: 16:9, ocupando a tela toda. As cenas 3D ganham visao mais larga; menus e textos em 2D sao
+esticados. Para a imagem 4:3 original, crie settings.ini na pasta com a linha "widescreen = 0".
+Os shaders são compilados em segundo plano: ao entrar numa área nova, alguns objetos podem
+aparecer um instante depois, em vez de o jogo travar. Para compilar na hora (com travadas),
+ponha a linha "background_shaders = 0" no settings.ini.
+
+Problemas: o arquivo sdmc:/switch/azkaban-nx/log.txt registra o que aconteceu na ultima execucao.

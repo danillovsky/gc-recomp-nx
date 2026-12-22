@@ -1,0 +1,3128 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4d1d740..8c344bf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -38,7 +38,12 @@ if(GC_FRONTEND)
+     target_link_libraries(gcrt_frontend PUBLIC gcrt starlet_gx_gles starlet::host "${SDL2_LIBRARY}")
+     if(GC_PROFILE_GENERATE)
+         # The instrumented objects do not reference the runtime's start-up registration themselves.
+-        target_link_options(gcrt_frontend PUBLIC -Wl,-u,__llvm_profile_runtime "${GC_PROFILE_RUNTIME}")
++        # Mach-O names carry one more underscore.
++        if(APPLE)
++            target_link_options(gcrt_frontend PUBLIC -Wl,-u,___llvm_profile_runtime "${GC_PROFILE_RUNTIME}")
++        else()
++            target_link_options(gcrt_frontend PUBLIC -Wl,-u,__llvm_profile_runtime "${GC_PROFILE_RUNTIME}")
++        endif()
+     endif()
+ 
+     # The settings menu and performance overlay (sbc-port-overlay), built in when its checkout exists.
+diff --git a/backend/include/gcbe/blob.h b/backend/include/gcbe/blob.h
+index 2f930aa..aad656b 100644
+--- a/backend/include/gcbe/blob.h
++++ b/backend/include/gcbe/blob.h
+@@ -8,10 +8,17 @@
+ #define GCBE_MAGIC 0x45424347u /* "GCBE" */
+ #define GCBE_VERSION 1u
+ /* Bumped whenever generated code changes; images from another translator are retranslated. */
+-#define GCBE_TRANSLATOR 40u
++#define GCBE_TRANSLATOR 41u
+ 
+ /* DISCOVERED: functions found in the DOL rather than taken from a symbol list. */
+-enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u };
++enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u, GCBE_FLAG_IO_CHECKS = 4u };
++/* Flags every image of this platform carries: Horizon delivers no fault for the loader to patch
++   an unchecked hardware access from, so its images check every access that could be one. */
++#ifdef __SWITCH__
++#define GCBE_FLAGS_PLATFORM GCBE_FLAG_IO_CHECKS
++#else
++#define GCBE_FLAGS_PLATFORM 0u
++#endif
+ 
+ typedef struct gcbe_header {
+     uint32_t magic, version, flags, translator;
+diff --git a/backend/loader.cpp b/backend/loader.cpp
+index 71890f0..00f6bd3 100644
+--- a/backend/loader.cpp
++++ b/backend/loader.cpp
+@@ -21,6 +21,8 @@
+ #include <libkern/OSCacheControl.h>
+ #include <pthread.h>
+ #include <sys/ucontext.h>
++#elif defined(__SWITCH__)
++#include <switch.h>
+ #else
+ #include <ucontext.h>
+ #endif
+@@ -98,7 +100,10 @@ const Symbol kRuntime[] = {
+ // replaces the instruction with a branch to a stub that calls gcbe_io_access:
+ //   str x30, [sp, #-16]!; ldr x30, 1f; blr x30; ldr x30, [sp], #16; b next; .word access; 1: .quad gcbe_io_stub
+ constexpr std::size_t kStub = 32, kStubs = 8192;
+-struct Region { std::uint8_t* code; std::size_t size; std::uint8_t* stubs; std::size_t room, used; Region* next; };
++// writable: offset from the executable view to a writable view of the same memory (Horizon's
++// JIT keeps two; elsewhere it is zero).
++struct Region { std::uint8_t* code; std::size_t size; std::uint8_t* stubs; std::size_t room, used; Region* next;
++                std::ptrdiff_t writable = 0; };
+ std::atomic<Region*> regions{nullptr};   // images are never unmapped
+ 
+ struct Access { bool load, vector; unsigned size, rt; std::uint8_t* at; std::uint32_t ea; };
+@@ -151,6 +156,17 @@ bool patch_access(std::uint8_t* pc, const std::uint64_t* x) {
+     pthread_jit_write_protect_np(1);
+     sys_icache_invalidate(stub, kStub);
+     sys_icache_invalidate(pc, 4);
++#elif defined(__SWITCH__)
++    // Written through the writable view, then made visible to instruction fetch.
++    std::uint8_t* const executable_stub = stub;
++    std::uint8_t* const executable_pc = pc;
++    stub += region->writable;
++    pc += region->writable;
++    store();
++    armDCacheFlush(stub, kStub);
++    armDCacheFlush(pc, 4);
++    armICacheInvalidate(executable_stub, kStub);
++    armICacheInvalidate(executable_pc, 4);
+ #else
+     const std::uintptr_t page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+     auto protect = [&](std::uint8_t* at, int protection) {
+@@ -167,6 +183,11 @@ bool patch_access(std::uint8_t* pc, const std::uint64_t* x) {
+ }
+ 
+ bool on_fault(void* context) {
++#ifdef __SWITCH__
++    // Horizon delivers no signals; faults stop in libnx's crash handler (sampler.cpp).
++    (void)context;
++    return false;
++#else
+     auto* uc = static_cast<ucontext_t*>(context);
+ #ifdef __APPLE__
+     const std::uint64_t* x = uc->uc_mcontext->__ss.__x;
+@@ -176,14 +197,16 @@ bool on_fault(void* context) {
+     const std::uint64_t pc = uc->uc_mcontext.pc;
+ #endif
+     return patch_access(reinterpret_cast<std::uint8_t*>(pc), x);
++#endif
+ }
+ 
+ std::size_t stub_room(std::size_t code_size) { return std::min(kStubs, code_size / 4); }
+ 
+-void watch_accesses(std::uint8_t* code, std::size_t size, std::uint8_t* stubs) {
++void watch_accesses(std::uint8_t* code, std::size_t size, std::uint8_t* stubs, std::ptrdiff_t writable = 0) {
+     gcrt::access_fault = on_fault;
+     gcrt::install_fault_handler();
+-    regions.store(new Region{code, size, stubs, stub_room(size), 0, regions.load(std::memory_order_relaxed)}, std::memory_order_release);
++    regions.store(new Region{code, size, stubs, stub_room(size), 0, regions.load(std::memory_order_relaxed), writable},
++                  std::memory_order_release);
+ }
+ 
+ const void* resolve(const std::string& name) {
+@@ -292,9 +315,37 @@ gcbe_program* gcbe_load(const char* path, char* error, size_t error_size) {
+         }
+         imports.push_back(a);
+     }
++#ifdef __SWITCH__
++    const std::size_t page = 0x1000;
++#else
+     std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
++#endif
+     const std::size_t code_pages = (h.code_size + page - 1) / page * page;
+     const std::size_t mapped = code_pages + stub_room(h.code_size) * kStub;
++#ifdef __SWITCH__
++    // Horizon: JIT memory with a writable and an executable view of the same pages (code memory,
++    // which Atmosphere grants homebrew). Code is copied and relocated through the writable view.
++    auto* jit = new Jit;
++    if (R_FAILED(jitCreate(jit, (mapped + page - 1) / page * page)) || jit->type != JitType_CodeMemory) {
++        fail(error, error_size, "cannot create JIT code memory for translated code (needs Atmosphere)");
++        return nullptr;
++    }
++    jitTransitionToWritable(jit);
++    auto* code = static_cast<std::uint8_t*>(jitGetRxAddr(jit));
++    auto* writable = static_cast<std::uint8_t*>(jitGetRwAddr(jit));
++    std::memcpy(writable, file.data() + h.code_offset, h.code_size);
++    const auto* relocs = reinterpret_cast<const gcbe_reloc*>(file.data() + h.relocs_offset);
++    for (std::uint32_t r = 0; r < h.reloc_count; ++r) {
++        if (relocs[r].import >= imports.size() || relocs[r].offset + 8 > h.code_size) {
++            fail(error, error_size, "translated code: bad relocation");
++            return nullptr;
++        }
++        auto value = reinterpret_cast<std::uint64_t>(imports[relocs[r].import]);
++        std::memcpy(writable + relocs[r].offset, &value, 8);
++    }
++    jitTransitionToExecutable(jit);
++    watch_accesses(code, h.code_size, code + code_pages, writable - code);
++#else
+ #ifdef __APPLE__
+     void* mem = mmap(nullptr, mapped, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+ #else
+@@ -331,6 +382,7 @@ gcbe_program* gcbe_load(const char* path, char* error, size_t error_size) {
+     __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + h.code_size));
+ #endif
+     watch_accesses(code, h.code_size, code + code_pages);
++#endif
+     auto* p = new gcbe_program;
+     p->code = code;
+     p->mapped = mapped;
+diff --git a/backend/modules.cpp b/backend/modules.cpp
+index 6286647..0289bb9 100644
+--- a/backend/modules.cpp
++++ b/backend/modules.cpp
+@@ -236,7 +236,7 @@ gcbe_program* translate_module(const Module& module, std::uint64_t key) {
+     char name[64];
+     std::snprintf(name, sizeof name, "/module-%u-%016llx.gcbe", module.id, static_cast<unsigned long long>(key));
+     const std::string path = cache_dir + name;
+-    const std::uint32_t flags = GCBE_FLAG_DISCOVERED | (gcrt::virtual_time ? GCBE_FLAG_VIRTUAL_TIME : 0);
++    const std::uint32_t flags = GCBE_FLAG_DISCOVERED | (gcrt::virtual_time ? GCBE_FLAG_VIRTUAL_TIME : 0) | GCBE_FLAGS_PLATFORM;
+     if (!gcbe_cache_valid(path.c_str(), sha, flags)) {
+         Request request;
+         request.dol_bytes = std::move(dol);
+diff --git a/frontend/include/gcrt/frontend.hpp b/frontend/include/gcrt/frontend.hpp
+index 3876b51..bee4dd4 100644
+--- a/frontend/include/gcrt/frontend.hpp
++++ b/frontend/include/gcrt/frontend.hpp
+@@ -16,6 +16,12 @@ struct GameInfo {
+     // Without a function list the functions are found in the executable.
+     const char* symbols = nullptr;
+     const char* config = nullptr;
++    // A controller layout file: lines "gamecube_button = sdl_button[+sdl_button...]" (see
++    // Pads::mapping in frontend.cpp). Missing file or lines keep the defaults.
++    const char* controls = nullptr;
++    // The right stick moves the game's C stick the other way on that axis, unless the layout
++    // file says "c_stick_x = normal" or "c_stick_y = normal" ("inverted" turns it on).
++    bool c_stick_flip_x = false, c_stick_flip_y = false;
+     // Game thread, at every retrace after input is polled; guest RAM is consistent here.
+     void (*retrace)(std::uint64_t field) = nullptr;
+     // Once the overlay is up, on the GL thread with the overlay's lock held: sbc-port-overlay
+@@ -30,6 +36,25 @@ struct GameInfo {
+     // GlesLimits::queued_tasks; 0 keeps Starlet's default. Deeper queues ride out slow frames at
+     // the cost of input lag.
+     unsigned queued_tasks = 0;
++    // Main thread, once the game's code is loaded and right before it starts (after any first
++    // launch translation).
++    void (*booting)() = nullptr;
++    // The picture fills the display: the frame is shown at the window's shape (16:9 on the Switch,
++    // the screen's on a Mac in full screen; never narrower than 4:3) and perspective projections
++    // that span it are widened to match (starlet::gx::set_projection_widening); 2D layers are
++    // stretched. Not the console's image. GCRT_WIDESCREEN=0/1 overrides it.
++    bool widescreen = false;
++    // Shaders built beside the game, for a GPU driver without program binaries (Mesa on the
++    // Switch): two builder threads compile the cache's programs.list and every new program while
++    // the draws that need one are skipped, instead of the GL thread stalling on the compile.
++    // Programs live in memory and are rebuilt every run. GCRT_BACKGROUND_SHADERS=0/1 overrides it.
++    bool background_shaders = false;
++    // For a driver without program binaries that cannot compile on a second context either (Mesa
++    // on the Switch): the cache's programs.list is compiled before the game starts, behind the
++    // progress bar, on the renderer's own context; programs the list lacks are compiled by the GL
++    // thread when first drawn and join the list. In memory, rebuilt every run. Takes precedence
++    // over background_shaders. GCRT_PREBUILT_SHADERS=0/1 overrides it.
++    bool prebuilt_shaders = false;
+ };
+ 
+ // Command line:
+diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
+index 1401fbe..f3e7571 100644
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -7,6 +7,9 @@
+ #include "gcrt/runtime.hpp"
+ #include "gcrt/sampler.hpp"
+ 
++#ifdef __APPLE__
++#include <mach/mach.h>
++#endif
+ #include <SDL.h>
+ #include <GLES3/gl31.h>
+ #include <starlet/disc/image.hpp>
+@@ -28,6 +31,8 @@
+ #endif
+ 
+ #include <algorithm>
++#include <numeric>
++#include <cctype>
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+@@ -55,10 +60,21 @@ namespace {
+ 
+ namespace sg = starlet::gx;
+ 
++// The window's size in pixels. SDL reports a Retina window in points while ANGLE's surface has the
++// screen's pixels (twice as many each way), so drawing at SDL's size filled the lower-left quarter
++// of the screen. Display measures the ratio once, from the viewport GL starts with (the surface's).
++double drawable_scale = 1;
++void drawable_size(SDL_Window* window, int& w, int& h) {
++    SDL_GL_GetDrawableSize(window, &w, &h);
++    w = static_cast<int>(w * drawable_scale + 0.5);
++    h = static_cast<int>(h * drawable_scale + 0.5);
++}
++
++// CPU times are reported in guest time: under GCRT_TIME_SCALE=K a host millisecond counts as K.
+ std::uint64_t thread_cpu_ns() {
+     timespec t;
+     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+-    return std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
++    return (std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec)) * time_scale_factor();
+ }
+ // Starlet's GL submission thread, recorded when it binds the context.
+ std::atomic<bool> gl_known{false};
+@@ -66,14 +82,25 @@ pthread_t gl_pthread;
+ clockid_t gl_clock;
+ std::uint64_t gl_cpu_ns() {
+     if (!gl_known) return 0;
++#ifdef __APPLE__
++    // macOS has no per-thread CPU clock ids; Mach reports the thread's times.
++    thread_basic_info_data_t info;
++    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
++    if (thread_info(pthread_mach_thread_np(gl_pthread), THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS)
++        return 0;
++    const std::uint64_t ns = (std::uint64_t(info.user_time.seconds) + info.system_time.seconds) * 1000000000ull +
++                             (std::uint64_t(info.user_time.microseconds) + info.system_time.microseconds) * 1000ull;
++    return ns * time_scale_factor();
++#else
+     timespec t;
+     clock_gettime(gl_clock, &t);
+-    return std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
++    return (std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec)) * time_scale_factor();
++#endif
+ }
+ std::uint64_t process_cpu_ns() {
+     timespec t;
+     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+-    return std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
++    return (std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec)) * time_scale_factor();
+ }
+ 
+ // Time the guest thread spends decoding and drawing the GX stream.
+@@ -201,7 +228,7 @@ void event(const SDL_Event& e) {
+ void frame(SDL_Window* window) {
+     if (!ready) return;
+     int w = 0, h = 0;
+-    SDL_GL_GetDrawableSize(window, &w, &h);
++    drawable_size(window, w, h);
+     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+     static bool failed = false;
+     {
+@@ -253,6 +280,43 @@ public:
+     std::string efb_dump;
+     unsigned copies = 0;
+     void draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
++        // Development (GCRT_TEX_DUMP=DIR): once, the images of maps 0-6 and the raw vertices of the
++        // first draw whose indirect stages add the previous coordinate (fb_addprev).
++        if (static const char* tex_dump = std::getenv("GCRT_TEX_DUMP"); tex_dump) {
++            static bool dumped = false;
++            bool adds = false;
++            for (unsigned i = 0; i < 16; ++i) adds |= (state.bp(static_cast<std::uint8_t>(0x10 + i)) >> 20) & 1;
++            if (adds && !dumped) {
++                dumped = true;
++                for (unsigned map = 0; map < 7; ++map) {
++                    const std::uint8_t base = map < 4 ? 0 : 0x20;
++                    const unsigned m = map & 3;
++                    const std::uint32_t image0 = state.bp(static_cast<std::uint8_t>(0x88 + base + m));
++                    const std::uint32_t address = (state.bp(static_cast<std::uint8_t>(0x94 + base + m)) & 0xFFFFFF) << 5;
++                    const unsigned w = (image0 & 1023) + 1, h = ((image0 >> 10) & 1023) + 1, format = (image0 >> 20) & 15;
++                    const std::size_t bytes = std::size_t(w) * h * (format == 6 ? 4 : format >= 2 && format != 8 && format != 9 ? 2 : 1);
++                    std::vector<std::uint8_t> buffer(bytes);
++                    const bool ok = memory.copy(address, buffer.data(), bytes);
++                    log("tex dump: map %u image0 %06x address %08x %ux%u format %u ok %d\n", map, image0, address, w, h, format, ok);
++                    if (FILE* f = std::fopen((std::string(tex_dump) + "/map" + std::to_string(map) + ".bin").c_str(), "wb")) {
++                        std::fwrite(buffer.data(), 1, bytes, f);
++                        std::fclose(f);
++                    }
++                }
++                log("tex dump: %u vertices, stride %zu, primitive %02x, vat words %08x %08x %08x %08x\n", unsigned(d.vertex_count),
++                    std::size_t(d.layout.stride), unsigned(d.primitive), state.cp(0x50), state.cp(0x60), state.cp(0x70), state.cp(0x80));
++                if (FILE* f = std::fopen((std::string(tex_dump) + "/vertices.bin").c_str(), "wb")) {
++                    if (d.vertices.data) std::fwrite(d.vertices.data, 1, d.vertices.size, f);
++                    std::fclose(f);
++                }
++                for (unsigned map = 0; map < 7; ++map) {
++                    const std::uint8_t base = map < 4 ? 0 : 0x20;
++                    log("tex dump: map %u mode0 %06x tlut %06x\n", map, state.bp(static_cast<std::uint8_t>(0x80 + base + (map & 3))),
++                        state.bp(static_cast<std::uint8_t>(0x98 + base + (map & 3))));
++                }
++                for (std::uint16_t a = 0x1040; a < 0x1042; ++a) log("tex dump: texgen %04x %08x post %08x\n", a, state.xf(a), state.xf(a + 0x10));
++            }
++        }
+         try {
+             r_.draw_direct(state, d, memory, sg::TextureCmprModel::gx_candidate_v1);
+         } catch (const std::exception& e) {
+@@ -375,7 +439,13 @@ struct Display {
+                                   windowed ? 480 : 0, flags);
+         if (window) gl = SDL_GL_CreateContext(window);
+         if (!gl) fatal("cannot create an OpenGL ES 3.1 context: %s", SDL_GetError());
+-        if (SDL_GL_SetSwapInterval(1) != 0) log("Display: no vsync (%s)\n", SDL_GetError());
++        int w = 0, h = 0;
++        SDL_GL_GetDrawableSize(window, &w, &h);
++        GLint viewport[4] = {};
++        glGetIntegerv(GL_VIEWPORT, viewport);
++        if (w > 0 && viewport[2] > w) drawable_scale = static_cast<double>(viewport[2]) / w;
++        // Under GCRT_TIME_SCALE the guest's fields pass faster than the display's.
++        if (SDL_GL_SetSwapInterval(time_scale_factor() > 1 ? 0 : 1) != 0) log("Display: no vsync (%s)\n", SDL_GetError());
+     }
+ };
+ 
+@@ -405,11 +475,17 @@ struct Pads {
+     std::uint64_t start = now_ns();
+ 
+     // GameCube places on the handheld: A south, B west, X east, Y north; L the left shoulder or
+-    // trigger, R the right trigger, Z the right shoulder; axial stick dead zone of 12%.
++    // trigger, R the right trigger, Z the right shoulder; axial stick dead zone of 12%. On the
++    // Switch, SDL reports the buttons by their labels (SDL A is the button marked A), and the
++    // GameCube letters go to the same letters so that the game's prompts match the console.
++    // GameInfo::controls can rebind any GameCube button (controls_path).
++    static inline std::string controls_path;
++    static inline bool c_stick_flip_x = false, c_stick_flip_y = false;   // GameInfo's
+     static starlet::host::GameCubeMapping mapping() {
+         using starlet::host::bit;
+         using starlet::host::Input;
+         starlet::host::GameCubeMapping m;
++        // By position, as on the GameCube pad: A below, B to the left, X to the right, Y on top.
+         m.a = bit(Input::south);
+         m.b = bit(Input::west);
+         m.x = bit(Input::east);
+@@ -427,8 +503,63 @@ struct Pads {
+         m.trigger_right = {true, false};
+         m.main_stick = {starlet::host::StickResponse::Shape::axial, 3932, false, 32768.f, false, 100};
+         m.c_stick = m.main_stick;
++        m.c_stick_flip_x = c_stick_flip_x;
++        m.c_stick_flip_y = c_stick_flip_y;
++        if (!controls_path.empty()) apply_controls(controls_path, m);
+         return m;
+     }
++    // "c_stick_x = normal|inverted" and "c_stick_y = ..." set the right stick's direction.
++    // "gamecube_button = sdl_button[+sdl_button...]" per line; '#' starts a comment. GameCube:
++    // a b x y z l r start up down left right. SDL (its game-controller names, a being the
++    // south or, on the Switch, the A-labelled button): a b x y back guide start leftstick
++    // rightstick leftshoulder rightshoulder dpup dpdown dpleft dpright lefttrigger righttrigger.
++    static void apply_controls(const std::string& path, starlet::host::GameCubeMapping& m) {
++        using starlet::host::Input;
++        FILE* f = std::fopen(path.c_str(), "r");
++        if (!f) return;
++        static const std::pair<const char*, Input> inputs[] = {
++            {"a", Input::south}, {"b", Input::east}, {"x", Input::west}, {"y", Input::north}, {"back", Input::back},
++            {"guide", Input::guide}, {"start", Input::start}, {"leftstick", Input::left_stick}, {"rightstick", Input::right_stick},
++            {"leftshoulder", Input::left_shoulder}, {"rightshoulder", Input::right_shoulder}, {"dpup", Input::dpad_up},
++            {"dpdown", Input::dpad_down}, {"dpleft", Input::dpad_left}, {"dpright", Input::dpad_right},
++            {"lefttrigger", Input::left_trigger}, {"righttrigger", Input::right_trigger}};
++        const std::pair<const char*, std::uint32_t*> buttons[] = {
++            {"a", &m.a}, {"b", &m.b}, {"x", &m.x}, {"y", &m.y}, {"z", &m.z}, {"l", &m.l}, {"r", &m.r}, {"start", &m.start},
++            {"up", &m.up}, {"down", &m.down}, {"left", &m.left}, {"right", &m.right}};
++        char line[256];
++        unsigned applied = 0;
++        while (std::fgets(line, sizeof line, f)) {
++            std::string text = line;
++            text = text.substr(0, text.find('#'));
++            text.erase(std::remove_if(text.begin(), text.end(), [](unsigned char c) { return std::isspace(c); }), text.end());
++            const auto eq = text.find('=');
++            if (eq == std::string::npos) continue;
++            const std::string name = text.substr(0, eq), value = text.substr(eq + 1);
++            if (name == "c_stick_x" || name == "c_stick_y") {
++                if (value != "normal" && value != "inverted") { log("controls: %s is normal or inverted, not '%s'\n", name.c_str(), value.c_str()); continue; }
++                (name == "c_stick_x" ? m.c_stick_flip_x : m.c_stick_flip_y) = value == "inverted";
++                ++applied;
++                continue;
++            }
++            std::uint32_t* target = nullptr;
++            for (const auto& [n, t] : buttons) if (name == n) target = t;
++            if (!target) { log("controls: unknown GameCube button '%s'\n", name.c_str()); continue; }
++            std::uint32_t bits = 0;
++            bool valid = !value.empty();
++            for (std::size_t start = 0; start <= value.size() && valid;) {
++                const auto plus = value.find('+', start);
++                const std::string input = value.substr(start, plus == std::string::npos ? std::string::npos : plus - start);
++                bool found = false;
++                for (const auto& [n, in] : inputs) if (input == n) { bits |= starlet::host::bit(in); found = true; }
++                if (!found) { log("controls: unknown controller button '%s'\n", input.c_str()); valid = false; }
++                if (plus == std::string::npos) break;
++                start = plus + 1;
++            }
++            if (valid) { *target = bits; ++applied; }
++        }
++        std::fclose(f);
++        log("controls: %u bindings from %s\n", applied, path.c_str());
++    }
+     std::unique_ptr<starlet::host::Controllers> controllers;
+     // SDL's controller state changes only when events are pumped (once per field, in the
+     // retrace handler), so the port 0 state is sampled there instead of on every SI poll.
+@@ -481,6 +612,17 @@ struct Pads {
+         if (keys[SDL_SCANCODE_RIGHT]) p.stick_x = 228;
+         if (keys[SDL_SCANCODE_UP]) p.stick_y = 228;
+         if (keys[SDL_SCANCODE_DOWN]) p.stick_y = 28;
++        // L and R fully pressed (A, S), the C stick (I J K L) and the d-pad (T F G H).
++        if (keys[SDL_SCANCODE_A]) { b |= PAD_L; p.trigger_l = 255; }
++        if (keys[SDL_SCANCODE_S]) { b |= PAD_R; p.trigger_r = 255; }
++        if (keys[SDL_SCANCODE_J]) p.cstick_x = 28;
++        if (keys[SDL_SCANCODE_L]) p.cstick_x = 228;
++        if (keys[SDL_SCANCODE_I]) p.cstick_y = 228;
++        if (keys[SDL_SCANCODE_K]) p.cstick_y = 28;
++        if (keys[SDL_SCANCODE_T]) b |= PAD_UP;
++        if (keys[SDL_SCANCODE_G]) b |= PAD_DOWN;
++        if (keys[SDL_SCANCODE_F]) b |= PAD_LEFT;
++        if (keys[SDL_SCANCODE_H]) b |= PAD_RIGHT;
+         p.buttons = b;
+         return p;
+     }
+@@ -511,7 +653,7 @@ std::uint32_t be32(const std::uint8_t* p) {
+ // A bar across the middle of the screen, filled to the given fraction.
+ void draw_progress(SDL_Window* window, double fraction) {
+     int w = 0, h = 0;
+-    SDL_GL_GetDrawableSize(window, &w, &h);
++    drawable_size(window, w, h);
+     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+     glDisable(GL_SCISSOR_TEST);
+     glClearColor(0.02f, 0.02f, 0.05f, 1.0f);
+@@ -561,6 +703,17 @@ void prepare_programs(sg::GlesRenderer& renderer, SDL_Window* window) {
+     renderer.build_programs_in_background();
+ }
+ 
++// GameInfo::prebuilt_shaders: the listed programs compiled here, on the renderer's context.
++void prebuild_programs(sg::GlesRenderer& renderer, SDL_Window* window) {
++    const std::uint64_t start = now_ns();
++    renderer.prebuild_programs([window](std::size_t done, std::size_t total) {
++        poll_quit();
++        draw_progress(window, double(done) / double(std::max<std::size_t>(1, total)));
++    });
++    const auto s = renderer.program_builder();
++    log("Prepared %zu shaders in %.1f s (%zu failed)\n", s.built + s.internal_built, (now_ns() - start) / 1e9, s.failed);
++}
++
+ // The game's code from the player's disc: cache/<ID>.gcbe while it was made from this
+ // disc's executable by this translator, otherwise translated now with a progress bar.
+ bool translated_program(SDL_Window* window, const GameInfo& game, const std::string& disc_path,
+@@ -581,9 +734,17 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+     }
+     std::uint8_t sha1[20];
+     std::vector<std::uint8_t> module_key = gcr::module_key(module_files);
++    // The configuration changes the translation (functions it adds), so it is part of the key.
++    if (game.config) {
++        if (FILE* f = std::fopen(game.config, "rb")) {
++            module_key.push_back(0);
++            for (int c; (c = std::fgetc(f)) != EOF;) module_key.push_back(static_cast<std::uint8_t>(c));
++            std::fclose(f);
++        }
++    }
+     gcbe::source_sha1(dol, module_key, sha1);
+     const std::string path = cache + "/" + std::string(reinterpret_cast<const char*>(header.data()), 6) + ".gcbe";
+-    const bool cached = gcbe_cache_valid(path.c_str(), sha1, game.symbols ? 0 : GCBE_FLAG_DISCOVERED);
++    const bool cached = gcbe_cache_valid(path.c_str(), sha1, (game.symbols ? 0 : GCBE_FLAG_DISCOVERED) | GCBE_FLAGS_PLATFORM);
+     log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
+     if (!cached) {
+         gcbe::Request request;
+@@ -622,10 +783,15 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+             error = "cannot translate the game's code: " + failure;
+             return false;
+         }
++#ifdef __SWITCH__
++        log("%s: translated %zu functions (%zu KiB of code) in %.1f s\n", game.title, stats.functions, stats.code_bytes / 1024,
++            (now_ns() - start) / 1e9);
++#else
+         rusage usage{};
+         getrusage(RUSAGE_SELF, &usage);
+         log("%s: translated %zu functions (%zu KiB of code) in %.1f s, peak RSS %ld MiB\n", game.title, stats.functions,
+             stats.code_bytes / 1024, (now_ns() - start) / 1e9, usage.ru_maxrss / 1024);
++#endif
+     }
+     char message[256];
+     gcbe_program* loaded = gcbe_load(path.c_str(), message, sizeof message);
+@@ -644,6 +810,9 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+ } // namespace
+ 
+ int run_frontend(const GameInfo& game, int argc, char** argv) {
++    if (game.controls) Pads::controls_path = game.controls;
++    Pads::c_stick_flip_x = game.c_stick_flip_x;
++    Pads::c_stick_flip_y = game.c_stick_flip_y;
+     if (argc < 4) {
+         std::fprintf(stderr, "usage: %s DISC SAVES SHADER_CACHE [--seconds S] [--capture DIR] [--capture-every N] "
+                              "[--windowed] [--input SCRIPT] [--nav PLAN [--nav-record FILE]] [--profile]\n", argv[0]);
+@@ -713,7 +882,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     Display display(game.title, windowed);
+     log("%s: GL renderer %s, %s\n", game.title, glGetString(GL_RENDERER), glGetString(GL_VERSION));
+     int width = 0, height = 0;
+-    SDL_GL_GetDrawableSize(display.window, &width, &height);
++    drawable_size(display.window, width, height);
+     log("Display: %dx%d\n", width, height);
+     // The game's code: compiled in, or translated from the disc before the renderer takes
+     // the GL context to its submission thread.
+@@ -734,6 +903,21 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+ 
+     sg::GlesLimits limits;
+     limits.efb.height = game.efb_height;
++    bool widescreen = game.widescreen;
++    if (const char* w = std::getenv("GCRT_WIDESCREEN")) widescreen = *w == '1';
++    if (widescreen) {
++        int across = 0, down = 0;
++        drawable_size(display.window, across, down);
++        if (across <= 0 || down <= 0) across = 16, down = 9;
++        // A display narrower than 4:3 keeps the console's shape.
++        if (across * 3 < down * 4) across = 4, down = 3;
++        const int common = std::gcd(across, down);
++        limits.aspect_width = across / common;
++        limits.aspect_height = down / common;
++        // A 4:3 view spread over across:down covers 4/3 / (across/down) of its width per unit.
++        sg::set_projection_widening(float(4.0 * down / (3.0 * across)));
++        log("%s: %d:%d picture, perspective views widened\n", game.title, limits.aspect_width, limits.aspect_height);
++    }
+     if (game.queued_tasks) limits.queued_tasks = game.queued_tasks;
+     limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
+     // Recompiled code writes guest RAM without telling the renderer.
+@@ -742,6 +926,25 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     limits.direct.snapshot_scale = 1;
+     limits.direct.program_cache = cache;
+     limits.direct.program_lists = {cache + "/programs.list"};
++    bool background_shaders = game.background_shaders;
++    if (const char* b = std::getenv("GCRT_BACKGROUND_SHADERS")) background_shaders = *b == '1';
++    bool prebuilt_shaders = game.prebuilt_shaders;
++    if (const char* b = std::getenv("GCRT_PREBUILT_SHADERS")) prebuilt_shaders = *b == '1';
++    if (prebuilt_shaders) {
++        background_shaders = false;
++        limits.direct.memory_programs = true;
++        limits.direct.builder_policy.inline_build = true;
++        log("%s: listed shaders built before the game starts, on the renderer's context\n", game.title);
++    }
++    if (background_shaders) {
++        limits.direct.memory_programs = true;
++        // Both workers keep building after start-up, what the game draws now first; the GL thread
++        // never links in their place (a link takes 0.1 to 1.4 s on the Switch).
++        limits.direct.builder_policy.request_workers = 2;
++        limits.direct.builder_policy.newest_first = true;
++        limits.direct.unready_link_ms = 0;
++        log("%s: shaders built in the background, their draws skipped meanwhile\n", game.title);
++    }
+     // The port's list of the game's programs, prebuilt at first launch.
+     if (const std::string shipped = shipped_program_list(); !shipped.empty()) limits.direct.program_lists.push_back(shipped);
+     static sg::GlesRenderer renderer(limits);
+@@ -760,7 +963,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+         }
+         if (!path.empty()) {
+             int w = 0, h = 0;
+-            SDL_GL_GetDrawableSize(display.window, &w, &h);
++            drawable_size(display.window, w, h);
+             std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * h * 4);
+             glBindFramebuffer(GL_FRAMEBUFFER, 0);
+             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+@@ -773,7 +976,10 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+         }
+         SDL_GL_SwapWindow(display.window);
+     });
+-    prepare_programs(renderer, display.window);
++    // In memory the listed programs are rebuilt every run: beside the intro, not behind a bar.
++    if (prebuilt_shaders) prebuild_programs(renderer, display.window);
++    else if (background_shaders) renderer.build_programs_in_background();
++    else prepare_programs(renderer, display.window);
+     static StarletRenderer adapter(renderer, game.efb_height);
+     if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
+     StarletOptions gx;
+@@ -795,7 +1001,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+ #endif
+                                       if (!gl_known) {
+                                           gl_pthread = pthread_self();
++#ifndef __APPLE__
+                                           pthread_getcpuclockid(gl_pthread, &gl_clock);
++#endif
+                                           gl_known = true;
+                                       }
+                                   },
+@@ -856,7 +1064,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+             ++stats.captures;
+         }
+         int dw = 0, dh = 0;
+-        SDL_GL_GetDrawableSize(display.window, &dw, &dh);
++        drawable_size(display.window, dw, dh);
+         // Presentation follows the commands queued so far, on the renderer's thread.
+         gx_post([vi_xfb = xfb, dw, dh] {
+             std::uint64_t t = thread_cpu_ns();
+@@ -954,6 +1162,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     std::string error;
+     // Input scripts and route plans count from the boot, after translation and shader preparation.
+     pads.start = now_ns();
++    if (game.booting) game.booting();
+     boot(options, error);
+     log("%s: %s\n", game.title, error.c_str());
+     return 1;
+diff --git a/recompiler/a64_backend.cpp b/recompiler/a64_backend.cpp
+index bd5d51e..a756a42 100644
+--- a/recompiler/a64_backend.cpp
++++ b/recompiler/a64_backend.cpp
+@@ -370,16 +370,30 @@ private:
+     // Valid addresses have bit 27 set only in the EFB and register window (gc_is_io). TBNZ
+     // reaches 32 KiB; a function whose cold code lies further away is generated again with
+     // the compare-and-branch form.
++    //
++    // Bit 27 is also set in the SDK's virtual memory window (0x7E000000, plain memory here), which
++    // a game that keeps data there reads tens of thousands of times a frame. Those addresses have
++    // bit 31 clear: the branch lands on a stub in the cold code that sends them back to the access
++    // and only hardware addresses on to the slow path (the compare form below tells the two apart
++    // by itself).
+     bool near_io_ = true;
+-    void io_check(unsigned ea, int cold, unsigned tmp = kT1) {
++    void io_check(unsigned ea, int cold_label, unsigned tmp = kT1) {
+         if (near_io_) {
+-            fix(cold, F_IMM14);
++            const int stub = new_label(), resume = new_label();
++            fix(stub, F_IMM14);
+             a_.tbz(ea, 27, 0, true);
++            bind(resume);
++            cold([=] {
++                bind(stub);
++                fix(resume, F_IMM14);
++                a_.tbz(ea, 31, 0, false);
++                jmp(cold_label);
++            });
+             return;
+         }
+         a_.lsr_imm(tmp, ea, 27);
+         a_.cmp_imm(tmp, 25);
+-        jcc(a64::EQ, cold);
++        jcc(a64::EQ, cold_label);
+     }
+     void cold(std::function<void()> fn);
+     void rounding(unsigned d) { a_.fcvt_sd(d, d); a_.fcvt_ds(d, d); }
+@@ -4022,8 +4036,12 @@ bool summarize_all(const gcr::Program& program, const Options& options, std::vec
+ 
+ } // namespace
+ 
+-bool translate(const gcr::Program& program, const Options& options, std::vector<std::uint8_t>& blob, Stats& stats,
++bool translate(const gcr::Program& program, const Options& requested, std::vector<std::uint8_t>& blob, Stats& stats,
+                const Progress& progress, std::string& error) {
++    // Development: GCBE_IO_CHECKS=1 checks every access as on Horizon (the image is then never
++    // valid for this host's cache, so each start translates again).
++    Options options = requested;
++    if (std::getenv("GCBE_IO_CHECKS")) options.io_faults = false;
+     const auto& functions = program.functions;
+     std::vector<Summary> sums;
+     std::size_t first = 0;
+@@ -4100,7 +4118,8 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+     gcbe_header h{};
+     h.magic = GCBE_MAGIC;
+     h.version = GCBE_VERSION;
+-    h.flags = (options.virtual_time ? GCBE_FLAG_VIRTUAL_TIME : 0) | (options.discovered ? GCBE_FLAG_DISCOVERED : 0);
++    h.flags = (options.virtual_time ? GCBE_FLAG_VIRTUAL_TIME : 0) | (options.discovered ? GCBE_FLAG_DISCOVERED : 0) |
++              (options.io_faults ? 0 : GCBE_FLAG_IO_CHECKS);
+     h.translator = GCBE_TRANSLATOR;
+     h.dol_hash = gcr::fnv1a(program.image->bytes());
+     sha1(program.image->bytes().data(), program.image->bytes().size(), h.dol_sha1);
+diff --git a/recompiler/a64_backend.hpp b/recompiler/a64_backend.hpp
+index db6bf96..ba3b4f7 100644
+--- a/recompiler/a64_backend.hpp
++++ b/recompiler/a64_backend.hpp
+@@ -18,7 +18,11 @@ struct Options {
+     bool virtual_time = false;   // count loop back-edges as guest time (GC_VIRTUAL_TIME)
+     // Guest accesses go unchecked: one that reaches a hardware register faults, and the loader
+     // replaces it with a call (gcbe_io_access). Off: a check before every access that could.
++#ifdef __SWITCH__
++    bool io_faults = false;   // no fault signals on Horizon (GCBE_FLAG_IO_CHECKS)
++#else
+     bool io_faults = true;
++#endif
+     bool discovered = false;     // functions found in the DOL (GCBE_FLAG_DISCOVERED)
+     // Sorted addresses of REL module sites (gcbe::RelocSite): their current word is executed
+     // from guest memory, so the translation holds whatever a later link writes there.
+diff --git a/runtime/include/gcrt/runtime.hpp b/runtime/include/gcrt/runtime.hpp
+index ffab9ae..0779326 100644
+--- a/runtime/include/gcrt/runtime.hpp
++++ b/runtime/include/gcrt/runtime.hpp
+@@ -14,6 +14,9 @@ namespace gcrt {
+ 
+ constexpr std::uint32_t kRamSize = 24u * 1024 * 1024;
+ constexpr std::uint32_t kAramSize = 16u * 1024 * 1024;
++// The SDK's virtual memory window (VMInit, segment register 7), mapped as plain memory.
++constexpr std::uint32_t kVmBase = 0x7E000000u;
++constexpr std::uint32_t kVmSize = 32u * 1024 * 1024;
+ // Wii: MEM2 at physical 0x10000000, mapped at 0x90000000 (cached) and 0xD0000000 (uncached).
+ constexpr std::uint32_t kMem2Size = 64u * 1024 * 1024;
+ constexpr std::uint32_t kMem2Physical = 0x10000000u;
+@@ -65,6 +68,10 @@ extern int verbosity;
+ 
+ // ---- Time and events (host monotonic clock) ------------------------------------------
+ std::uint64_t now_ns();
++// GCRT_TIME_SCALE (measurement, cpu.cpp): the host time to wait for a span of guest time, and
++// the factor itself (1 when off).
++std::uint64_t host_wait_ns(std::uint64_t guest_ns);
++unsigned time_scale_factor();
+ // Deterministic mode (GCRT_VIRTUAL_TIME): see cpu.cpp.
+ extern bool virtual_time;
+ void advance_virtual_time(std::uint64_t to_ns);
+diff --git a/runtime/src/cpu.cpp b/runtime/src/cpu.cpp
+index 5995346..5100c5c 100644
+--- a/runtime/src/cpu.cpp
++++ b/runtime/src/cpu.cpp
+@@ -71,13 +71,52 @@ std::uint64_t virtual_base = 1000000000ull, counted_steps = 0;
+ }
+ bool virtual_time = false;
+ 
++namespace {
++// GCRT_TIME_SCALE=K (measurement): from GCRT_TIME_SCALE_FROM seconds after the start (default
++// 0), the guest's clock runs K times faster than the host's. Every deadline then leaves the
++// host 1/K of the time, as on a machine K times slower: with K near the ratio between this
++// host and a console (about 9 between an M1 and the Switch), the frame rate reported against
++// that clock is the one to expect there, and a change's effect on it can be measured here.
++// The picture runs in fast motion; the sound device cannot follow.
++struct TimeScale {
++    std::uint64_t k = 0, from = 0;
++    TimeScale() {
++        if (const char* v = std::getenv("GCRT_TIME_SCALE")) k = std::strtoull(v, nullptr, 10);
++        if (k < 2) { k = 0; return; }
++        const char* f = std::getenv("GCRT_TIME_SCALE_FROM");
++        timespec t;
++        clock_gettime(CLOCK_MONOTONIC, &t);
++        from = std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec) +
++               static_cast<std::uint64_t>((f ? std::atof(f) : 0.0) * 1e9);
++    }
++};
++const TimeScale& time_scale() {
++    static const TimeScale scale;
++    return scale;
++}
++}
++
+ std::uint64_t now_ns() {
+     if (virtual_time) return virtual_base + (gc_steps - counted_steps) * kStepNs;
++    const TimeScale& scale = time_scale();
++    timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    const std::uint64_t real = std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
++    if (!scale.k || real <= scale.from) return real;
++    return scale.from + (real - scale.from) * scale.k;
++}
++
++std::uint64_t host_wait_ns(std::uint64_t guest_ns) {
++    const TimeScale& scale = time_scale();
++    if (!scale.k) return guest_ns;
+     timespec t;
+     clock_gettime(CLOCK_MONOTONIC, &t);
+-    return std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
++    const std::uint64_t real = std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
++    return real < scale.from ? guest_ns : std::max<std::uint64_t>(guest_ns / scale.k, 1);
+ }
+ 
++unsigned time_scale_factor() { return time_scale().k ? static_cast<unsigned>(time_scale().k) : 1; }
++
+ void advance_virtual_time(std::uint64_t to_ns) {
+     std::uint64_t now = now_ns();
+     virtual_base = std::max(now, to_ns);
+@@ -242,7 +281,49 @@ void gc_jump(gc_ctx* c, uint32_t target, uint32_t from) {
+     f(c);
+ }
+ 
++// Performance monitor counters (PMC1-4, SPRs 953/954/957/958; user copies 937/938/941/942).
++// Some games time with them: GAZE69's pre-retrace callback waits for PMC1 to move. A counter
++// whose event (MMCR0/MMCR1) is selected and not frozen counts processor cycles; a counter
++// without an event holds its value.
++namespace {
++std::uint64_t pmc_cycles() {
++    const std::uint64_t ns = now_ns();
++    return wii() ? ns / 1000 * 729 + ns % 1000 * 729 / 1000 : ns / 1000 * 486 + ns % 1000 * 486 / 1000;
++}
++int pmc_index(std::uint32_t n) {
++    switch (n) {
++    case 953: case 937: return 0;
++    case 954: case 938: return 1;
++    case 957: case 941: return 2;
++    case 958: case 942: return 3;
++    default: return -1;
++    }
++}
++std::uint32_t pmc_base[4];
++std::uint64_t pmc_since[4];
++bool pmc_counting(int i) {
++    const std::uint32_t mmcr0 = sprs[952], mmcr1 = sprs[956];
++    if (mmcr0 & 0x80000000u) return false;   // FC: counters frozen
++    switch (i) {
++    case 0: return (mmcr0 >> 6) & 0x7F;
++    case 1: return mmcr0 & 0x3F;
++    case 2: return (mmcr1 >> 27) & 0x1F;
++    default: return (mmcr1 >> 22) & 0x1F;
++    }
++}
++std::uint32_t pmc_read(int i) {
++    return pmc_counting(i) ? pmc_base[i] + static_cast<std::uint32_t>(pmc_cycles() - pmc_since[i]) : pmc_base[i];
++}
++void pmc_latch() {
++    for (int i = 0; i < 4; ++i) {
++        pmc_base[i] = pmc_read(i);
++        pmc_since[i] = pmc_cycles();
++    }
++}
++} // namespace
++
+ uint32_t gc_mfspr(gc_ctx*, uint32_t n) {
++    if (const int i = pmc_index(n); i >= 0) return pmc_read(i);
+     switch (n) {
+     case 22: return read_dec();
+     case 268: return static_cast<uint32_t>(timebase());
+@@ -253,6 +334,16 @@ uint32_t gc_mfspr(gc_ctx*, uint32_t n) {
+ }
+ 
+ void gc_mtspr(gc_ctx* c, uint32_t n, uint32_t value) {
++    if (const int i = pmc_index(n); i >= 0) {
++        pmc_latch();
++        pmc_base[i] = value;
++        return;
++    }
++    if (n == 952 || n == 956) {   // MMCR0, MMCR1: counting continues from the current values
++        pmc_latch();
++        sprs[n] = value;
++        return;
++    }
+     switch (n) {
+     case 912:
+         // Translated code handles psq with GQR0 as the float format, which the EABI keeps.
+@@ -280,7 +371,11 @@ void gc_sc(gc_ctx*) {}
+ void hle_OSNotifyLink(gc_ctx*) { modules_changed(); }
+ void hle_OSNotifyUnlink(gc_ctx*) { modules_changed(); }
+ 
+-void gc_rfi(gc_ctx*, uint32_t pc) { fatal("rfi at %08x outside the replaced OS context code", pc); }
++void gc_rfi(gc_ctx* c, uint32_t pc) {
++    const uint32_t target = sprs[26] | 0x80000000u;
++    gc_msr = sprs[27];
++    gc_jump(c, target, pc);
++}
+ 
+ void gc_trap(gc_ctx* c, uint32_t pc) {
+     fatal("trap at %08x (lr %08x r3 %08x r4 %08x)", pc, c->lr, c->r[3], c->r[4]);
+diff --git a/runtime/src/events.cpp b/runtime/src/events.cpp
+index f83f43a..29babd7 100644
+--- a/runtime/src/events.cpp
++++ b/runtime/src/events.cpp
+@@ -2,6 +2,7 @@
+ // thread raises gc_attn when the earliest event falls due so running guest code stops
+ // at its next loop back-edge.
+ #include "gcrt/runtime.hpp"
++#include "starlet/thread_role.hpp"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -32,10 +33,14 @@ std::uint64_t timer_target = ~0ull;
+ 
+ void note_next_due() { next_due.store(queue.empty() ? ~0ull : queue.back().when, std::memory_order_release); }
+ bool woken = false;
++// The guest thread is in wait_for_event (under mu). A wakeup is a system call on Horizon even
++// with no thread waiting, and most are raised while the guest runs, often by the guest itself.
++bool guest_waiting = false;
+ bool running = false;
+ std::thread timer;
+ 
+ void timer_main() {
++    starlet::thread_started(starlet::ThreadRole::guest_timer);
+     std::unique_lock<std::mutex> lock(mu);
+     while (running) {
+         if (queue.empty()) {
+@@ -46,13 +51,13 @@ void timer_main() {
+         std::uint64_t when = queue.back().when, now = now_ns();
+         if (now >= when) {
+             raise_attention();
+-            guest_cv.notify_all();
++            if (guest_waiting) guest_cv.notify_all();
+             // The guest consumes due events at its next safepoint; check again shortly.
+             timer_target = now + 500000;
+-            timer_cv.wait_for(lock, std::chrono::microseconds(500));
++            timer_cv.wait_for(lock, std::chrono::nanoseconds(host_wait_ns(500000)));
+         } else {
+             timer_target = when;
+-            timer_cv.wait_for(lock, std::chrono::nanoseconds(when - now));
++            timer_cv.wait_for(lock, std::chrono::nanoseconds(host_wait_ns(when - now)));
+         }
+     }
+ }
+@@ -68,7 +73,7 @@ EventId schedule_at(std::uint64_t when_ns, std::function<void()> fn) {
+     // Already due: stop the guest directly instead of waking the timer thread to do it.
+     if (!virtual_time && when_ns <= now_ns()) {
+         raise_attention();
+-        guest_cv.notify_all();
++        if (guest_waiting) guest_cv.notify_all();
+     } else if (when_ns < timer_target) {
+         timer_target = when_ns;
+         timer_cv.notify_all();
+@@ -143,17 +148,21 @@ void wait_for_event(std::uint64_t max_ns) {
+     if (!queue.empty() && queue.back().when < deadline) deadline = queue.back().when;
+     std::uint64_t now = now_ns();
+     if (deadline <= now) return;
+-    guest_cv.wait_for(lock, std::chrono::nanoseconds(deadline - now), [] { return woken; });
++    guest_waiting = true;
++    guest_cv.wait_for(lock, std::chrono::nanoseconds(host_wait_ns(deadline - now)), [] { return woken; });
++    guest_waiting = false;
+     woken = false;
+ }
+ 
+ void wake_guest() {
++    bool waiting;
+     {
+         std::lock_guard<std::mutex> lock(mu);
+         woken = true;
++        waiting = guest_waiting;
+     }
+     raise_attention();
+-    guest_cv.notify_all();
++    if (waiting) guest_cv.notify_all();
+ }
+ 
+ void events_start() {
+diff --git a/runtime/src/exi.cpp b/runtime/src/exi.cpp
+index af797f8..df2dd61 100644
+--- a/runtime/src/exi.cpp
++++ b/runtime/src/exi.cpp
+@@ -67,7 +67,11 @@ struct IplChip final : ExiDevice {
+         std::time_t now = std::time(nullptr);
+         std::tm local{};
+         localtime_r(&now, &local);
++#ifdef __SWITCH__
++        std::time_t local_seconds = now;   // Horizon's newlib keeps no time zone
++#else
+         std::time_t local_seconds = now + local.tm_gmtoff;
++#endif
+         return static_cast<std::uint32_t>(local_seconds - 946684800);
+     }
+     void write(const std::uint8_t* b, std::size_t n) override {
+diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
+index 224968a..7c2dd39 100644
+--- a/runtime/src/gx.cpp
++++ b/runtime/src/gx.cpp
+@@ -11,6 +11,7 @@
+ #include "gcrt/gx.hpp"
+ #include "gcrt/io.hpp"
+ #include "gcrt/runtime.hpp"
++#include "starlet/thread_role.hpp"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -75,18 +76,27 @@ struct Worker {
+     std::deque<Item> items;
+     std::size_t queued = 0;
+     bool busy = false;
++    // Wakeups are system calls on Horizon whether or not a thread waits, and the guest posts
++    // hundreds of bursts a frame: each side notifies only a thread that is waiting.
++    bool idle = false;
++    unsigned waiters = 0;
+     std::thread thread;
+     std::thread::id id;
+ 
+     void start() {
+         thread = std::thread([this] {
++            starlet::thread_started(starlet::ThreadRole::gx);
+             id = std::this_thread::get_id();
+             backend->attach();
+             for (;;) {
+                 Item item;
+                 {
+                     std::unique_lock<std::mutex> lock(mutex);
+-                    work.wait(lock, [this] { return !items.empty(); });
++                    while (items.empty()) {
++                        idle = true;
++                        work.wait(lock);
++                    }
++                    idle = false;
+                     item = std::move(items.front());
+                     items.pop_front();
+                     busy = true;
+@@ -95,31 +105,45 @@ struct Worker {
+                 else backend->feed(item.bytes.data(), item.bytes.size());
+                 if (item.fifo_end && item.epoch == gp_epoch.load(std::memory_order_relaxed))
+                     gp_read.store(item.fifo_end, std::memory_order_release);
++                bool wake;
+                 {
+                     std::lock_guard<std::mutex> lock(mutex);
+                     queued -= item.bytes.size();
+                     busy = false;
++                    wake = waiters != 0;
+                 }
+-                progress.notify_all();
++                if (wake) progress.notify_all();
+             }
+         });
+         thread.detach();
+     }
+     void post(Item item) {
+         std::unique_lock<std::mutex> lock(mutex);
+-        progress.wait(lock, [this] { return queued < kQueueLimit; });
++        if (queued >= kQueueLimit) {
++            ++waiters;
++            progress.wait(lock, [this] { return queued < kQueueLimit; });
++            --waiters;
++        }
+         queued += item.bytes.size();
+         items.push_back(std::move(item));
+-        work.notify_one();
++        const bool wake = idle;
++        lock.unlock();
++        if (wake) work.notify_one();
+     }
+     void drain() {
+         std::unique_lock<std::mutex> lock(mutex);
++        if (items.empty() && !busy) return;
++        ++waiters;
+         progress.wait(lock, [this] { return items.empty() && !busy; });
++        --waiters;
+     }
+     bool on_worker() const { return std::this_thread::get_id() == id; }
+ };
+ Worker* worker = nullptr;
+ 
++// The GX thread reached the point where feeding stopped at a FIFO breakpoint (below).
++void post_breakpoint_reached(std::uint64_t stop);
++
+ struct CommandProcessor final : Device {
+     std::uint16_t regs[0x40] = {};
+     const char* name() const override { return "CP"; }
+@@ -150,20 +174,106 @@ struct CommandProcessor final : Device {
+             latched = high ? lo : 0;
+             return high ? value >> 16 : value & 0xFFFF;
+         }
++        // The performance counters (XF/RAS busy and wait, vertex cache, clocks per vertex) are
++        // not modelled and, as on the console, readable at any moment. A game that samples
++        // them at the end of every frame (GXReadXfRasMetric, GXReadVCacheMetric) must not wait
++        // here for the GX thread to finish that frame. GCRT_CP_SYNC_COUNTERS=1 keeps the wait,
++        // for A/B checks.
++        if (o >= 0x40 && o < 0x80) {
++            static const bool wait = std::getenv("GCRT_CP_SYNC_COUNTERS") != nullptr;
++            if (!wait) return regs[o / 2];
++        }
+         gx_drain();
+-        if (o == 0x00) return 0x0C;          // GP idle for reads and commands
++        // Everything fed has been processed: the GP is at the breakpoint it was fed up to.
++        if (feed_stopped && !at_breakpoint) {
++            at_breakpoint = true;
++            interrupts_changed();
++        }
++        if (o == 0x00) return 0x0C | (at_breakpoint ? 0x10 : 0);   // GP idle for reads and commands
+         return o < 0x80 ? regs[o / 2] : 0;
+     }
++    // FIFO breakpoint (GXEnableBreakPt). In a linked FIFO the GP stops where its read pointer
++    // meets the enabled breakpoint; bursts behind it wait here until the breakpoint moves or
++    // is disabled. The stop shows in status bit 4 and raises the CP interrupt when bit 5 of
++    // the control register enables it.
++    //
++    // Feeding stops at once (feed_stopped), but the GP is at the breakpoint (at_breakpoint, the
++    // status bit and the interrupt) only when the GX thread has processed what was fed, as on
++    // the console, where the interrupt follows the GP. A game that queues frames behind
++    // breakpoints computes its next frame meanwhile; delivered at the write, the interrupt's
++    // handler (it reads the status, which waits for the GX thread) held the game for the whole
++    // of the GX thread's frame. GCRT_CP_SYNC_BREAK=1 keeps that, for A/B checks.
++    std::vector<std::uint8_t> held;
++    bool at_breakpoint = false, feed_stopped = false;
++    std::uint64_t stop = 0;
++    static constexpr std::uint32_t kPtrMask = 0x03FFFFE0u;
++    bool stops() const { return (regs[1] & 0x2) && (pair(0x38) & kPtrMask) == (pair(0x3C) & kPtrMask); }
++    std::uint32_t after_read() const {
++        std::uint32_t next = (pair(0x38) & kPtrMask) + 32;
++        const std::uint32_t end = pair(0x24) & kPtrMask;
++        return end && next > end ? pair(0x20) & kPtrMask : next;
++    }
++    void feed(const std::uint8_t* b, std::uint32_t after) {
++        set_pair(0x38, after);
++        const std::size_t n = pending.size();
++        pending.resize(n + 32);
++        std::memcpy(pending.data() + n, b, 32);
++        pending_end = after;
++    }
++    void note_breakpoint() {
++        static const bool at_write = std::getenv("GCRT_CP_SYNC_BREAK") != nullptr;
++        const bool hit = stops();
++        if (hit == feed_stopped) return;
++        feed_stopped = hit;
++        ++stop;
++        if (hit && worker && !virtual_time && !at_write) {
++            post_breakpoint_reached(stop);
++            return;
++        }
++        if (hit == at_breakpoint) return;
++        at_breakpoint = hit;
++        interrupts_changed();
++    }
++    // Guest thread: the GX thread got to stop number `reached`.
++    void gp_reached(std::uint64_t reached) {
++        if (reached != stop || !feed_stopped || at_breakpoint) return;
++        at_breakpoint = true;
++        interrupts_changed();
++    }
++    // One burst written to the linked FIFO; after is the write pointer behind it.
++    void gp_burst(const std::uint8_t* b, std::uint32_t after) {
++        set_pair(0x34, after);
++        if (stops() || !held.empty()) held.insert(held.end(), b, b + 32);
++        else feed(b, after);
++        set_pair(0x30, static_cast<std::uint32_t>(held.size()));
++        note_breakpoint();
++    }
++    void update_breakpoint() {
++        std::size_t off = 0;
++        if (linked())
++            for (; off < held.size() && !stops(); off += 32) feed(held.data() + off, after_read());
++        if (off) {
++            held.erase(held.begin(), held.begin() + static_cast<std::ptrdiff_t>(off));
++            set_pair(0x30, static_cast<std::uint32_t>(held.size()));
++            gx_flush();
++        }
++        note_breakpoint();
++    }
+     void write16(std::uint32_t o, std::uint32_t v) override {
+         if (o >= 0x80) return;
++        static const bool cp_log = std::getenv("GCRT_CP_LOG") != nullptr;
++        static unsigned cp_logged = 0;
++        if (cp_log && cp_logged < 400) { ++cp_logged; log("cp: write %02x = %04x\n", o, v); }
+         regs[o / 2] = static_cast<std::uint16_t>(v);
+         // A new read pointer (GXSetGPFifo): bytes still queued no longer move it.
+         if (o == 0x38 || o == 0x3A) {
+             gp_epoch.fetch_add(1, std::memory_order_relaxed);
+             gp_read.store(pair(0x38), std::memory_order_release);
++            held.clear();
+         }
++        if (o == 0x02 || o == 0x3C || o == 0x3E || o == 0x38 || o == 0x3A) update_breakpoint();
+     }
+-    std::uint32_t irq() override { return 0; }
++    std::uint32_t irq() override { return at_breakpoint && (regs[1] & 0x20) ? PI_CP : 0; }
+ };
+ 
+ struct PixelEngine final : Device {
+@@ -231,6 +341,11 @@ struct PixelEngine final : Device {
+ CommandProcessor cp;
+ PixelEngine pe;
+ 
++void on_guest(std::function<void()> change);
++void post_breakpoint_reached(std::uint64_t stop) {
++    gx_post([stop] { on_guest([stop] { cp.gp_reached(stop); }); });
++}
++
+ // Development (GCRT_GX_TRACE): recent gather bursts and CPU FIFO changes, printed when the
+ // backend rejects the stream.
+ struct TraceEntry {
+@@ -276,16 +391,10 @@ struct Pipe final : GatherPipe {
+                 wptr = base;
+                 wrap ^= 0x04000000u;
+             }
++            if (linked) cp.gp_burst(b, wptr);
+         }
+         set_cpu_fifo_write(wptr | wrap);
+         if (linked) {
+-            cp.set_pair(0x34, wptr);
+-            cp.set_pair(0x38, wptr);
+-            cp.set_pair(0x30, 0);
+-            const std::size_t n = pending.size();
+-            pending.resize(n + 32 * count);
+-            std::memcpy(pending.data() + n, bytes, 32 * count);
+-            pending_end = wptr;
+             static const std::size_t threshold = std::getenv("GCRT_GX_EAGER") ? 32 : kFeedThreshold;
+             if (pending.size() >= threshold) gx_flush();
+         }
+diff --git a/runtime/src/gx_starlet.cpp b/runtime/src/gx_starlet.cpp
+index 8a72b36..abdc0c5 100644
+--- a/runtime/src/gx_starlet.cpp
++++ b/runtime/src/gx_starlet.cpp
+@@ -34,6 +34,14 @@ struct RamReader final : sg::MemoryReader {
+         if (!phys_ok(address, static_cast<std::uint32_t>(size))) return {};
+         return {phys(address), size};
+     }
++    // Display lists are parsed where they are, as the GP reads them: no copy of every list
++    // called, and their draws name the list's own bytes (source_identity). The game does not
++    // rewrite a list the GP has yet to read, on the console either.
++    sg::ByteView begin_borrow(std::uint32_t address, std::size_t size) override {
++        static const bool copies = std::getenv("GCRT_GX_COPY_LISTS") != nullptr;
++        if (copies || !phys_ok(address, static_cast<std::uint32_t>(size))) return {};
++        return {phys(address), size};
++    }
+     // Vertex and matrix arrays: canonical bytes from the array base to the end of its RAM
+     // (MEM1, or a Wii's MEM2).
+     sg::MemoryArrayView array_view(std::uint32_t address) override {
+diff --git a/runtime/src/io.cpp b/runtime/src/io.cpp
+index 53a70e0..829e2f0 100644
+--- a/runtime/src/io.cpp
++++ b/runtime/src/io.cpp
+@@ -15,6 +15,23 @@ struct Mapping {
+ std::vector<Mapping> mappings;
+ GatherPipe* pipe = nullptr;
+ EfbAccess* efb = nullptr;
++// The SDK's virtual memory window: plain memory at gc_mem + kVmBase (memory_init), reached
++// here by accesses that translated code routes through I/O.
++bool is_fake_vmem(std::uint32_t address) {
++    return address - kVmBase < kVmSize;
++}
++
++std::uint32_t fake_vmem_read(std::uint32_t address, unsigned size) {
++    std::uint32_t value = 0;
++    for (unsigned i = 0; i < size; ++i)
++        value = (value << 8) | gc_mem[kVmBase + ((address - kVmBase + i) & (kVmSize - 1))];
++    return value;
++}
++
++void fake_vmem_write(std::uint32_t address, std::uint32_t value, unsigned size) {
++    for (unsigned i = 0; i < size; ++i)
++        gc_mem[kVmBase + ((address - kVmBase + i) & (kVmSize - 1))] = static_cast<std::uint8_t>(value >> (8 * (size - i - 1)));
++}
+ 
+ // Processor interface: interrupt cause and mask, CPU FIFO pointers, reset and revision.
+ struct ProcessorInterface final : Device {
+@@ -130,14 +147,32 @@ using namespace gcrt;
+ 
+ extern "C" {
+ 
++// The virtual memory window first, and whole: a game that keeps data there reads it tens of
++// thousands of times a frame, and each read came through the hardware path below (the pipe's
++// flush with its stack buffer, then byte by byte).
+ uint8_t gc_io_read8(uint32_t ea) {
++    if (__builtin_expect(is_fake_vmem(ea), 1)) return gc_mem[ea];
+     gather_sync();
+     std::uint32_t v = gc_io_read16(ea & ~1u);
+     return static_cast<uint8_t>((ea & 1) ? v : v >> 8);
+ }
+ 
++namespace {
++[[gnu::noinline]] std::uint16_t hardware_read16(std::uint32_t ea);
++[[gnu::noinline]] std::uint32_t hardware_read32(std::uint32_t ea);
++}
+ uint16_t gc_io_read16(uint32_t ea) {
++    if (__builtin_expect(ea - gcrt::kVmBase <= gcrt::kVmSize - 2, 1)) {
++        std::uint16_t v;
++        std::memcpy(&v, gc_mem + ea, 2);
++        return __builtin_bswap16(v);
++    }
++    return hardware_read16(ea);
++}
++namespace {
++std::uint16_t hardware_read16(std::uint32_t ea) {
+     gather_sync();
++    if (is_fake_vmem(ea)) return static_cast<uint16_t>(fake_vmem_read(ea, 2));
+     if ((ea >> 24) == 0xC8) {
+         std::uint32_t w = efb ? efb->read32(ea & ~3u) : 0;
+         return static_cast<uint16_t>((ea & 2) ? w : w >> 16);
+@@ -147,17 +182,30 @@ uint16_t gc_io_read16(uint32_t ea) {
+     if (!d) unmapped("16-bit read", ea);
+     return static_cast<uint16_t>(d->read16(o));
+ }
++}
+ 
+ uint32_t gc_io_read32(uint32_t ea) {
++    if (__builtin_expect(ea - gcrt::kVmBase <= gcrt::kVmSize - 4, 1)) {
++        std::uint32_t v;
++        std::memcpy(&v, gc_mem + ea, 4);
++        return __builtin_bswap32(v);
++    }
++    return hardware_read32(ea);
++}
++namespace {
++std::uint32_t hardware_read32(std::uint32_t ea) {
+     gather_sync();
++    if (is_fake_vmem(ea)) return fake_vmem_read(ea, 4);
+     if ((ea >> 24) == 0xC8) return efb ? efb->read32(ea) : 0;
+     std::uint32_t o;
+     Device* d = find(ea, o);
+     if (!d) unmapped("32-bit read", ea);
+     return d->read32(o);
+ }
++}
+ 
+ void gc_io_write8(uint32_t ea, uint8_t v) {
++    if (is_fake_vmem(ea)) { fake_vmem_write(ea, v, 1); return; }
+     if (gc_gather_store(ea, v, 1)) return;
+     gather_sync();
+     if ((ea & 0xFFFFF000u) == 0xCC008000u && pipe) {
+@@ -168,6 +216,7 @@ void gc_io_write8(uint32_t ea, uint8_t v) {
+ }
+ 
+ void gc_io_write16(uint32_t ea, uint16_t v) {
++    if (is_fake_vmem(ea)) { fake_vmem_write(ea, v, 2); return; }
+     if (gc_gather_store(ea, v, 2)) return;
+     gather_sync();
+     if ((ea & 0xFFFFF000u) == 0xCC008000u && pipe) {
+@@ -186,7 +235,20 @@ void gc_io_write16(uint32_t ea, uint16_t v) {
+     d->write16(o, v);
+ }
+ 
++namespace {
++[[gnu::noinline]] void hardware_write32(std::uint32_t ea, std::uint32_t v);
++}
+ void gc_io_write32(uint32_t ea, uint32_t v) {
++    if (__builtin_expect(ea - gcrt::kVmBase <= gcrt::kVmSize - 4, 1)) {
++        v = __builtin_bswap32(v);
++        std::memcpy(gc_mem + ea, &v, 4);
++        return;
++    }
++    hardware_write32(ea, v);
++}
++namespace {
++void hardware_write32(std::uint32_t ea, std::uint32_t v) {
++    if (is_fake_vmem(ea)) { fake_vmem_write(ea, v, 4); return; }
+     if (gc_gather_store(ea, v, 4)) return;
+     gather_sync();
+     if ((ea & 0xFFFFF000u) == 0xCC008000u && pipe) {
+@@ -205,6 +267,7 @@ void gc_io_write32(uint32_t ea, uint32_t v) {
+     interrupt_check.store(true, std::memory_order_relaxed);
+     d->write32(o, v);
+ }
++}
+ 
+ gc_gather gc_gp = {};
+ 
+diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
+index 1ed6789..b348c21 100644
+--- a/runtime/src/memory.cpp
++++ b/runtime/src/memory.cpp
+@@ -6,6 +6,7 @@
+ #include "gcrt/runtime.hpp"
+ 
+ #include <algorithm>
++#include <initializer_list>
+ #include <atomic>
+ #include <csignal>
+ #include <cstdlib>
+@@ -17,6 +18,9 @@
+ #ifdef __linux__
+ #include <sys/syscall.h>
+ #endif
++#ifdef __SWITCH__
++#include <switch.h>
++#endif
+ 
+ uint8_t* gc_mem = nullptr;
+ 
+@@ -80,6 +84,7 @@ void protect(std::size_t page, bool read_only, std::size_t pages = 1) {
+     for (std::uint32_t mirror : region.mirrors)
+         mprotect(gc_mem + mirror + (page - region.first) * page_size, pages * page_size, read_only ? PROT_READ : PROT_READ | PROT_WRITE);
+ }
++#ifndef __SWITCH__
+ void on_fault(int signal, siginfo_t* info, void* context) {
+     const auto at = reinterpret_cast<std::uintptr_t>(info->si_addr), base = reinterpret_cast<std::uintptr_t>(gc_mem);
+     if (tracking && at >= base) {
+@@ -108,7 +113,9 @@ void on_fault(int signal, siginfo_t* info, void* context) {
+         std::raise(signal);
+     }
+ }
++#endif
+ 
++#ifndef __SWITCH__
+ int shared_memory(std::size_t size) {
+ #ifdef __linux__
+     int fd = static_cast<int>(syscall(SYS_memfd_create, "gcram", 0));
+@@ -125,9 +132,38 @@ int shared_memory(std::size_t size) {
+     }
+     return fd;
+ }
++#endif
+ } // namespace
+ 
++#ifdef __SWITCH__
++namespace {
++// Horizon: one shared-memory block mapped at each of the given guest addresses, so that the
++// views (cached and uncached MEM1, for instance) are the same physical memory.
++bool map_shared(std::size_t size, std::initializer_list<std::uint32_t> at) {
++    SharedMemory block;
++    if (R_FAILED(shmemCreate(&block, size, Perm_Rw, Perm_Rw))) return false;
++    for (std::uint32_t a : at)
++        if (R_FAILED(svcMapSharedMemory(block.handle, gc_mem + a, size, Perm_Rw))) return false;
++    return true;
++}
++} // namespace
++#endif
++
+ bool memory_init() {
++#ifdef __SWITCH__
++    // The 4 GiB guest space is reserved address space: unmapped pages fault, as on the hosts.
++    virtmemLock();
++    void* reserved = virtmemFindAslr(kSpace + 2 * kGuard, 0);
++    const bool ok = reserved && virtmemAddReservation(reserved, kSpace + 2 * kGuard);
++    virtmemUnlock();
++    if (!ok) return false;
++    gc_mem = static_cast<std::uint8_t*>(reserved) + kGuard;
++    if (!map_shared(kRamMap, {0x80000000u, 0xC0000000u})) return false;
++    if (wii() && !map_shared(kMem2Size, {0x90000000u, 0xD0000000u})) return false;
++    if (!map_shared(kLockedCache, {0xE0000000u}) || !map_shared(kVmSize, {kVmBase})) return false;
++    aram_ = static_cast<std::uint8_t*>(std::calloc(kAramSize, 1));
++    return aram_ != nullptr;
++#else
+     // Room on both sides: translated code adds an access's offset to a host address.
+     void* base = mmap(nullptr, kSpace + 2 * kGuard, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+     if (base == MAP_FAILED) return false;
+@@ -150,14 +186,26 @@ bool memory_init() {
+     }
+     void* lc = mmap(gc_mem + 0xE0000000u, kLockedCache, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+     if (lc == MAP_FAILED) return false;
++    // The SDK's virtual memory window (VMInit: segment 7, pages backed by ARAM on the console)
++    // as plain memory, so that translated loads and stores reach it directly. The page-fault
++    // handler that would swap pages through ARAM never runs.
++    void* vm = mmap(gc_mem + kVmBase, kVmSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
++    if (vm == MAP_FAILED) return false;
+     aram_ = static_cast<std::uint8_t*>(std::calloc(kAramSize, 1));
+     return aram_ != nullptr;
++#endif
+ }
+ 
+ std::uint8_t* aram() { return aram_; }
+ 
+ void ram_tracking_enable() {
++#ifdef __SWITCH__
++    // No signals on Horizon: texture uploads compare bytes instead of tracking page writes.
++    return;
++#else
+     if (tracking || !gc_mem) return;
++    // GCRT_NO_RAM_TRACKING=1: as on Horizon, to measure and check that path on a desktop host.
++    if (std::getenv("GCRT_NO_RAM_TRACKING")) return;
+     page_size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+     mem1_pages = kRamSize / page_size;
+     regions[0] = {{0x80000000u, 0xC0000000u}, 0, mem1_pages};
+@@ -174,6 +222,7 @@ void ram_tracking_enable() {
+     sigaction(SIGSEGV, &action, &previous_segv);
+     sigaction(SIGBUS, &action, &previous_bus);
+     tracking = true;
++#endif
+ }
+ 
+ std::uint64_t ram_range_generation(std::uint32_t physical, std::uint32_t size) {
+diff --git a/runtime/src/sampler.cpp b/runtime/src/sampler.cpp
+index a902082..97391a1 100644
+--- a/runtime/src/sampler.cpp
++++ b/runtime/src/sampler.cpp
+@@ -1,6 +1,7 @@
+ // In-process sampling of the guest thread: a timer thread signals it, and the handler
+ // records which recompiled functions (f_XXXXXXXX) are on its host stack. Reports the
+ // innermost guest function and its callers, by sample count.
++#ifndef __SWITCH__
+ #include "gcrt/runtime.hpp"
+ #include "gcrt/sampler.hpp"
+ 
+@@ -381,3 +382,56 @@ void watch_dma(const char* what, std::uint32_t physical, std::uint32_t size) {
+     }
+ }
+ } // namespace gcrt
++
++#else  // __SWITCH__
++// Horizon has no signals, dladdr or backtrace: sampling is off, guest functions are found in
++// the translated code's sorted entry points, and faults go to libnx's crash handler.
++#include "gcrt/runtime.hpp"
++#include "gcrt/sampler.hpp"
++
++#include <algorithm>
++#include <cstdio>
++#include <mutex>
++#include <utility>
++#include <vector>
++
++namespace gcrt {
++namespace {
++std::vector<std::pair<std::uintptr_t, std::uint32_t>> translated;
++// The port's own profiler asks from its thread while the game loads a module.
++std::mutex translated_lock;
++}
++std::uint32_t guest_function(void* address) {
++    std::lock_guard<std::mutex> hold(translated_lock);
++    const auto a = reinterpret_cast<std::uintptr_t>(address);
++    auto it = std::upper_bound(translated.begin(), translated.end(), std::make_pair(a, ~0u));
++    return it == translated.begin() ? 0 : std::prev(it)->second;
++}
++void sampler_start(unsigned) {}
++void sampler_start_thread(pthread_t, unsigned) {}
++void sampler_report(unsigned) {}
++void sampler_reset() {}
++void sampler_add_functions(const gc_func_entry* functions, unsigned count) {
++    std::lock_guard<std::mutex> hold(translated_lock);
++    for (unsigned i = 0; i < count; ++i)
++        translated.emplace_back(reinterpret_cast<std::uintptr_t>(functions[i].func), functions[i].start);
++    std::sort(translated.begin(), translated.end());
++}
++void sampler_dump(const std::string&) {}
++bool (*access_fault)(void* context) = nullptr;
++void install_fault_handler() {}
++void log_guest_stack(const char* why) { log("%s\n", why); }
++void watch_dma(const char* what, std::uint32_t physical, std::uint32_t size) {
++    physical &= 0x01FFFFFF;
++    if (gc_watch_hi > gc_watch_lo && physical < gc_watch_hi && physical + size > gc_watch_lo)
++        log("watch: %s %08x+%x\n", what, physical, size);
++}
++} // namespace gcrt
++
++uint32_t gc_watch_lo = 0, gc_watch_hi = 0;
++extern "C" void gc_watch_hit(uint32_t ea, uint32_t size, uint64_t value) {
++    static unsigned hits = 0;
++    if (hits++ > 200) return;
++    gcrt::log("watch: store%u %08x = %llx\n", size * 8, ea, static_cast<unsigned long long>(value));
++}
++#endif // __SWITCH__
+diff --git a/third_party/starlet/include/starlet/gx/gles/direct.hpp b/third_party/starlet/include/starlet/gx/gles/direct.hpp
+index 8d30d0e..10c1a14 100644
+--- a/third_party/starlet/include/starlet/gx/gles/direct.hpp
++++ b/third_party/starlet/include/starlet/gx/gles/direct.hpp
+@@ -49,6 +49,10 @@ struct GlesDirectLimits {
+     // Fast shading with a cache: programs missing from it are built in the background while
+     // their draws are skipped. Otherwise the GL thread compiles them before the draw.
+     bool background_programs = true;
++    // A driver without program binaries (Mesa on the Switch) still gets background programs:
++    // the builder hands its linked programs over in memory (see GlesProgramCache), rebuilt
++    // every run.
++    bool memory_programs = false;
+     // A program its draws have waited for unready_link_ms since its request, and that no builder
+     // worker has started, is linked by the GL thread itself: one frame as long as the link
+     // instead of a longer gap. 0 always waits.
+@@ -282,6 +286,8 @@ public:
+     GlesProgramBuilderStats program_builder() const;
+     // Ends the builder's start-up phase; see GlesProgramBuilder::background.
+     void build_programs_in_background();
++    // Builds the program lists on the renderer's own context; see GlesProgramBuilder::build_listed.
++    void prebuild_programs(const std::function<void(std::size_t done, std::size_t total)>& progress);
+ private:
+     struct Impl;
+     std::unique_ptr<Impl> impl_;
+diff --git a/third_party/starlet/include/starlet/gx/gles/program_builder.hpp b/third_party/starlet/include/starlet/gx/gles/program_builder.hpp
+index 6d418e8..92982a7 100644
+--- a/third_party/starlet/include/starlet/gx/gles/program_builder.hpp
++++ b/third_party/starlet/include/starlet/gx/gles/program_builder.hpp
+@@ -36,6 +36,11 @@ struct GlesProgramBuilderPolicy {
+     bool normal_priority = false;
+     // The newest request first: what the game draws now before what it drew earlier.
+     bool newest_first = false;
++    // No worker threads and no contexts of their own, for a driver that cannot compile on a
++    // second context beside the renderer's (Mesa on the Switch links programs that lack their
++    // uniform blocks, then hangs): build_listed builds the lists on the renderer's own context,
++    // and the renderer links everything else itself. running() is false.
++    bool inline_build = false;
+ };
+ // A renderer's own programs, such as its texture copies: listed as internal_program_word and three
+ // words only the renderer knows, and cached apart from the programs of draws.
+@@ -100,11 +105,16 @@ public:
+     // a worker builds it or when it is not requested.
+     bool claim(const std::string& vertex, const std::string& fragment);
+     GlesProgramBuilderStats stats() const;
++    // With inline_build and an in-memory cache: builds the listed programs on the calling thread,
++    // whose current context is the renderer's, and keeps them for the renderer's loads. progress
++    // runs before each program and after the last, with the count built and the total.
++    void build_listed(const std::function<void(std::size_t done, std::size_t total)>& progress);
+ 
+ private:
+     struct Context;
+     struct Entry { std::vector<std::uint32_t> words; bool batched = false, instanced = false, internal = false; std::uint32_t options = 0; };
+     void work(unsigned index);
++    void build_entry(const Entry&);
+     void plan();
+     bool serve_request();
+     void build(GlesProgramCache&, const std::string& vertex, const std::string& fragment, std::atomic<std::size_t>& count);
+@@ -120,6 +130,7 @@ private:
+     std::vector<Entry> todo_; // Written before planned_, then read only.
+     std::atomic<std::size_t> next_{0}, finished_{0};
+     std::atomic<bool> stop_{false}, planned_{false}, background_{false};
++    bool warm_ = false; // build_listed: each program draws once, so the driver finishes it now.
+     std::atomic<std::size_t> listed_{0}, built_{0}, internal_built_{0}, rejected_{0}, failed_{0}, requested_{0};
+     std::chrono::steady_clock::time_point start_;
+     std::vector<std::thread> threads_;
+diff --git a/third_party/starlet/include/starlet/gx/gles/program_cache.hpp b/third_party/starlet/include/starlet/gx/gles/program_cache.hpp
+index c7c6b12..602a2e0 100644
+--- a/third_party/starlet/include/starlet/gx/gles/program_cache.hpp
++++ b/third_party/starlet/include/starlet/gx/gles/program_cache.hpp
+@@ -3,7 +3,9 @@
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <mutex>
+ #include <string>
++#include <unordered_map>
+ 
+ namespace starlet::gx {
+ 
+@@ -19,11 +21,18 @@ public:
+     // An empty directory, a missing parent directory or a driver without program
+     // binary formats disables the cache: every load misses and nothing is stored.
+     // Above max_entries, the least recently written entries are removed.
+-    explicit GlesProgramCache(std::string directory);
++    // With memory, a driver without binary formats (Mesa on the Switch) gets a cache of linked
++    // programs instead, for this run only: a builder thread keeps each program it links (its
++    // context shares objects with the renderer's) and load hands it over, once.
++    // STARLET_PROGRAMS_IN_MEMORY=1 asks for memory even where binaries exist.
++    explicit GlesProgramCache(std::string directory, bool memory = false);
+     static constexpr std::size_t max_entries = 4096;
+     GlesProgramCache(const GlesProgramCache&) = delete;
+     GlesProgramCache& operator=(const GlesProgramCache&) = delete;
+     bool enabled() const { return enabled_; }
++    bool in_memory() const { return memory_; }
++    // Memory: keeps a program linked on this thread's context for load to hand over.
++    void keep(unsigned program, const std::string& vertex, const std::string& fragment);
+     // A linked program for these sources, or 0. Entries the driver no longer
+     // accepts are deleted.
+     unsigned load(const std::string& vertex, const std::string& fragment);
+@@ -36,8 +45,11 @@ public:
+ 
+ private:
+     std::string path(const std::string& vertex, const std::string& fragment) const;
++    std::uint64_t key(const std::string& vertex, const std::string& fragment) const;
+     std::string directory_, identity_;
+-    bool enabled_ = false;
++    bool enabled_ = false, memory_ = false;
++    mutable std::mutex kept_mutex_;
++    std::unordered_map<std::uint64_t, unsigned> kept_;
+     std::atomic<std::uint64_t> hits_{0}, misses_{0}, rejected_{0}, stored_{0}, store_failures_{0};
+ };
+ 
+diff --git a/third_party/starlet/include/starlet/gx/gles/renderer.hpp b/third_party/starlet/include/starlet/gx/gles/renderer.hpp
+index eac7691..69fe7b6 100644
+--- a/third_party/starlet/include/starlet/gx/gles/renderer.hpp
++++ b/third_party/starlet/include/starlet/gx/gles/renderer.hpp
+@@ -198,6 +198,8 @@ public:
+     // Owner thread; starts the direct path, and so its program builder, if no draw has yet.
+     GlesProgramBuilderStats program_builder();
+     void build_programs_in_background();
++    // The program lists built on this thread's context, the renderer's; see GlesProgramBuilder::build_listed.
++    void prebuild_programs(const std::function<void(std::size_t done, std::size_t total)>& progress);
+ private:
+     struct Impl;
+     std::unique_ptr<Impl> impl_;
+diff --git a/third_party/starlet/include/starlet/gx/indirect.hpp b/third_party/starlet/include/starlet/gx/indirect.hpp
+index 8c224cf..f614505 100644
+--- a/third_party/starlet/include/starlet/gx/indirect.hpp
++++ b/third_party/starlet/include/starlet/gx/indirect.hpp
+@@ -15,6 +15,8 @@ struct IndirectStage {
+     std::uint8_t format = 0;
+     // 1: texture LOD from the coordinate before wrapping and offset.
+     std::uint8_t lod_unmodified = 0;
++    // 1: the previous stage's coordinate is added (fb_addprev, bit 20 of the stage register).
++    std::uint8_t add_prev = 0;
+ };
+ struct IndirectMatrix {
+     std::array<std::array<std::int32_t, 4>, 2> rows{}; // signed11 coefficients, signed exponent.
+@@ -44,7 +46,15 @@ std::string indirect_sample_glsl(const IndirectStage&, const std::string& sample
+ std::string indirect_bias_glsl(const IndirectStage&);
+ const char* indirect_offset_glsl();
+ // True when a stage's coordinate goes through the S17.7 indirect path.
+-inline bool indirect_coordinate(const IndirectStage& s) { return s.matrix || s.wrap_s || s.wrap_t; }
++inline bool indirect_coordinate(const IndirectStage& s) { return s.matrix || s.wrap_s || s.wrap_t || s.add_prev; }
++// A stage that samples no texture but computes the coordinate a later add_prev stage adds.
++inline bool indirect_coordinate_only(const IndirectSnapshot& snapshot, const TevPipeline& tev, unsigned stage) {
++    return !tev_stage_samples(tev, stage) && indirect_coordinate(snapshot.stages[stage]);
++}
++inline bool indirect_adds_previous(const IndirectSnapshot& snapshot) {
++    for (const auto& s : snapshot.stages) if (s.add_prev) return true;
++    return false;
++}
+ inline bool indirect_coordinates(const IndirectSnapshot& snapshot) {
+     for (const auto& s : snapshot.stages) if (indirect_coordinate(s)) return true;
+     return false;
+diff --git a/third_party/starlet/include/starlet/gx/state.hpp b/third_party/starlet/include/starlet/gx/state.hpp
+index b310b9d..bedff96 100644
+--- a/third_party/starlet/include/starlet/gx/state.hpp
++++ b/third_party/starlet/include/starlet/gx/state.hpp
+@@ -70,6 +70,12 @@ struct EfbLayout {
+     bool operator!=(const EfbLayout& other) const { return !(*this == other); }
+ };
+ 
++// Widescreen: perspective projections whose viewport spans the whole EFB width are narrowed by
++// factor horizontally (3/4 for a 4:3 frame shown at 16:9), so the scene covers a wider view and
++// keeps its proportions once the frame is stretched. Smaller viewports (render-to-texture
++// passes) and orthographic projections (2D layers) are left alone. 1 is the console's image.
++void set_projection_widening(float factor);
++
+ class State {
+ public:
+     explicit State(EfbLayout efb = {});
+diff --git a/third_party/starlet/include/starlet/host/pad.hpp b/third_party/starlet/include/starlet/host/pad.hpp
+index 79a34e7..8e9ddd2 100644
+--- a/third_party/starlet/include/starlet/host/pad.hpp
++++ b/third_party/starlet/include/starlet/host/pad.hpp
+@@ -100,6 +100,8 @@ struct GameCubeMapping {
+     };
+     Analog trigger_left, trigger_right;
+     StickResponse main_stick, c_stick;  // the left and right sticks
++    // The C stick reaches the game mirrored on that axis (a camera that turns the other way).
++    bool c_stick_flip_x = false, c_stick_flip_y = false;
+ };
+ GameCubePad to_gamecube(const Gamepad& pad, const GameCubeMapping& mapping);
+ 
+diff --git a/third_party/starlet/include/starlet/thread_role.hpp b/third_party/starlet/include/starlet/thread_role.hpp
+new file mode 100644
+index 0000000..749bf1f
+--- /dev/null
++++ b/third_party/starlet/include/starlet/thread_role.hpp
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include <atomic>
++
++namespace starlet {
++
++// The long-lived threads Starlet and its hosts start. A platform with few cores (the Switch
++// gives a program three) places them by role: each thread reports its role as it begins.
++enum class ThreadRole : int {
++    guest_timer = 1,    // Posts the guest's timed events (retraces, DSP, DVD).
++    gx = 2,             // Decodes the guest's GX command stream into draws.
++    gl = 3,             // Submits draws to the host GPU.
++    audio = 4,          // The host audio device's callback.
++    shader_builder = 5, // Compiles shader programs beside the game.
++};
++using ThreadPlacement = void (*)(ThreadRole);
++
++inline std::atomic<ThreadPlacement> thread_placement{nullptr};
++
++// Set once, before the threads start. Without one, threads stay where the system put them.
++inline void set_thread_placement(ThreadPlacement placement) { thread_placement.store(placement); }
++// Called on the thread itself, first thing.
++inline void thread_started(ThreadRole role) {
++    if (const auto placement = thread_placement.load()) placement(role);
++}
++
++} // namespace starlet
+diff --git a/third_party/starlet/src/card/card.cpp b/third_party/starlet/src/card/card.cpp
+index 46aa2ed..12012be 100644
+--- a/third_party/starlet/src/card/card.cpp
++++ b/third_party/starlet/src/card/card.cpp
+@@ -174,7 +174,12 @@ std::uint64_t now_os_time() {
+     // Sub-second ticks keep two formats in one second apart.
+     const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::system_clock::now().time_since_epoch()).count() % 1000000;
+-    return os_time(std::int64_t(now), local.tm_gmtoff) + std::uint64_t(micros) * 40500000u / 1000000u;
++#ifdef __SWITCH__
++    const long offset = 0;   // Horizon's newlib keeps no time zone (see format.cpp).
++#else
++    const long offset = local.tm_gmtoff;
++#endif
++    return os_time(std::int64_t(now), offset) + std::uint64_t(micros) * 40500000u / 1000000u;
+ }
+ 
+ }
+diff --git a/third_party/starlet/src/card/format.cpp b/third_party/starlet/src/card/format.cpp
+index e51ead7..537f27c 100644
+--- a/third_party/starlet/src/card/format.cpp
++++ b/third_party/starlet/src/card/format.cpp
+@@ -159,7 +159,12 @@ std::uint32_t card_time_now() {
+     const std::time_t now = std::time(nullptr);
+     std::tm local{};
+     localtime_r(&now, &local);
++#ifdef __SWITCH__
++    // Horizon's newlib keeps no time zone: card times use the console clock as local time.
++    return std::uint32_t(std::int64_t(now) - 946684800);
++#else
+     return std::uint32_t(std::int64_t(now) + local.tm_gmtoff - 946684800);
++#endif
+ }
+ 
+ std::optional<std::vector<std::uint8_t>> build_image(int size_mbits, const Identity& id, const std::vector<File>& files) {
+diff --git a/third_party/starlet/src/dsp/microcode.cpp b/third_party/starlet/src/dsp/microcode.cpp
+index 895211d..6c1eaf5 100644
+--- a/third_party/starlet/src/dsp/microcode.cpp
++++ b/third_party/starlet/src/dsp/microcode.cpp
+@@ -48,6 +48,9 @@ std::unique_ptr<Microcode> create_microcode(std::uint32_t hash, Host& host, cons
+     case kGalaxyHash: return create_jasystem_later(host, hash, options);
+     case kAxHash:
+     case kAxEarlyHash: return create_ax(host, hash, options);
++    // Experimental: the AX build in Harry Potter and the Prisoner of Azkaban (GAZE69, 0xF60
++    // words), served by the model of the later AX microcode.
++    case 0x249ff028u: return create_ax(host, kAxHash, options);
+     case kAxWiiHash: return create_ax_wii(host, options);
+     default: return nullptr;
+     }
+diff --git a/third_party/starlet/src/gx/direct.cpp b/third_party/starlet/src/gx/direct.cpp
+index a4d5be7..363394d 100644
+--- a/third_party/starlet/src/gx/direct.cpp
++++ b/third_party/starlet/src/gx/direct.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ #include "starlet/gx/direct.hpp"
+ 
+ #include <cstring>
+@@ -240,6 +242,15 @@ DirectProgramResult plan_direct_program(const State& state, const VertexLayout&
+         const auto use = tev_input_use(stage);
+         if (use.raster_mask & ~p->transform.computed_colors)
+             return fail(DrawError::missing_input, "TEV consumes an unavailable raster color");
++        if (indirect_coordinate_only(p->indirect, p->tev, i)) {
++            const auto& s = p->indirect.stages[i];
++            if (stage.texture_coord >= p->transform.texgen_count)
++                return fail(DrawError::missing_input, "indirect coordinate consumes an unavailable texture coordinate");
++            if (s.matrix > 3 || s.lookup > 3 || s.bias > 7 || s.wrap_s > 6 || s.wrap_t > 6 ||
++                (s.matrix && !(p->indirect.lookup_mask & (1u << s.lookup))))
++                return fail(DrawError::unsupported_state, "invalid captured indirect stage");
++            continue;
++        }
+         if (!tev_stage_samples(p->tev, i)) continue;
+         if (stage.texture_coord >= p->transform.texgen_count)
+             return fail(DrawError::missing_input, "TEV consumes an unavailable texture coordinate");
+@@ -287,6 +298,14 @@ DirectProgramResult plan_direct_program(const State& state, const VertexLayout&
+         p->fragment = fast_fragment_source(p->tev, p->indirect, p->maps, p->early_depth, p->constant_alpha, batched, p->affine, p->fog,
+                                            wide_registers(state), p->z_texture, (batched_options & batched_zero_alpha) != 0, vertex_fog,
+                                            p->biased_maps);
++        // Development (STARLET_SHADER_DUMP=FILE): the first fast fragment program with fb_addprev.
++        if (static const char* dump = std::getenv("STARLET_SHADER_DUMP"); dump && indirect_adds_previous(p->indirect)) {
++            static bool written = false;
++            if (!written) {
++                written = true;
++                if (FILE* f = std::fopen(dump, "w")) { std::fputs(p->fragment.c_str(), f); std::fclose(f); }
++            }
++        }
+         return {{}, std::move(p)};
+     }
+     if (p->rgba6) {
+@@ -367,6 +386,14 @@ DrawStatus plan_direct_textures(const State& state, const DirectProgram& program
+     };
+     for (unsigned i = 0; i < program.tev.stage_count; ++i) {
+         const auto& stage = program.tev.stages[i];
++        if (indirect_coordinate_only(program.indirect, program.tev, i)) {
++            // No texture: the coordinate is in texels of the coordinate's own scale.
++            if (const auto error = check_scale(stage.texture_coord)) return reject(DrawError::unsupported_state, error);
++            const auto scale = coordinate_scale(stage.texture_coord);
++            out.coordinate_scale[i] = {{float(scale.s), float(scale.t)}};
++            out.image_size[i] = {{1.0f, 1.0f}};
++            continue;
++        }
+         if (!tev_stage_samples(program.tev, i)) continue;
+         if (const auto error = check_scale(stage.texture_coord)) return reject(DrawError::unsupported_state, error);
+         const auto& d = out.textures[stage.texture_map];
+diff --git a/third_party/starlet/src/gx/draw.cpp b/third_party/starlet/src/gx/draw.cpp
+index 7301581..917bd14 100644
+--- a/third_party/starlet/src/gx/draw.cpp
++++ b/third_party/starlet/src/gx/draw.cpp
+@@ -289,6 +289,13 @@ GlesDrawResult plan_gles_draw(const DrawPacket& packet, FramebufferFetch fetch,
+         const auto use = tev_input_use(stage);
+         if (use.raster_mask & ~packet.transform->pipeline.computed_colors)
+             return reject("TEV raster input is absent from the transform");
++        if (indirect_coordinate_only(*packet.indirect, packet.tev->pipeline, i)) {
++            const auto& scale = packet.raster->coordinates[stage.texture_coord];
++            if ((scale.words[0] | scale.words[1]) & 0x20000) return reject("GX cylindrical coordinate wrapping is not implemented");
++            p.coordinate_scale[i] = {{float(scale.s), float(scale.t)}};
++            p.image_size[i] = {{1.0f, 1.0f}};
++            continue;
++        }
+         if (!tev_stage_samples(packet.tev->pipeline, i)) continue;
+         const auto error = sampling(stage.texture_map, stage.texture_coord);
+         if (!error.empty()) return reject(error);
+@@ -306,7 +313,7 @@ GlesDrawResult plan_gles_draw(const DrawPacket& packet, FramebufferFetch fetch,
+         const auto& stage = packet.indirect->stages[i];
+         p.key.insert(p.key.end(), {stage.matrix, stage.lookup,
+                                    static_cast<std::uint8_t>(stage.bias | stage.format << 3 | stage.lod_unmodified << 5),
+-                                   static_cast<std::uint8_t>(stage.wrap_s | stage.wrap_t << 3)});
++                                   static_cast<std::uint8_t>(stage.wrap_s | stage.wrap_t << 3 | stage.add_prev << 6)});
+     }
+     if (packet.indirect->lookup_mask & ~15u) return reject("invalid indirect lookup mask");
+     for (unsigned i = 0; i < 4; ++i) if (packet.indirect->lookup_mask & (1u << i)) {
+@@ -460,8 +467,25 @@ std::string gles_fragment_source(const TevPipeline& tev_pipeline, const std::str
+             << "    ivec4 indirectSample" << i << "=gxQuantize(" << sample_expression(lookup.map,
+                 "vec2(indirectUV" + std::to_string(i) + ")*uGxIndirectScale[" + std::to_string(i) + "].zw") << ");\n";
+     }
++    const bool adds_previous = indirect_adds_previous(indirect);
++    if (adds_previous) fragment << "    ivec2 gxPrevUV=ivec2(0);\n";
+     for (unsigned i = 0; i < tev_pipeline.stage_count; ++i) {
+         const auto& stage = tev_pipeline.stages[i];
++        if (adds_previous && !tev_stage_samples(tev_pipeline, i) && indirect_coordinate(indirect.stages[i])) {
++            const auto& s = indirect.stages[i];
++            const auto c = std::to_string(unsigned(stage.texture_coord)), n = std::to_string(i);
++            fragment << "    ivec2 base" << n << "=ivec2((gx_tex" << c << ".xy/gx_tex" << c << ".z)*uGxCoordinateScale[" << n
++                     << "]*uGxImageSize[" << n << "]*128.0);\n";
++            if (s.matrix)
++                fragment << "    ivec2 offset" << n << "=gxIndirectOffset("
++                         << indirect_sample_glsl(s, "indirectSample" + std::to_string(unsigned(s.lookup))) << ",uGxIndirectRows["
++                         << (s.matrix - 1) * 2 << "],uGxIndirectRows[" << (s.matrix - 1) * 2 + 1 << "]," << indirect_bias_glsl(s) << ");\n";
++            else fragment << "    ivec2 offset" << n << "=ivec2(0);\n";
++            fragment << "    ivec2 fixed" << n << "=(" << (s.add_prev ? "gxPrevUV+" : "") << indirect_wrap_glsl(s, "base" + n) << "+offset"
++                     << n << ")&ivec2(0xffffff);\n"
++                     << "    gxPrevUV=(fixed" << n << "&ivec2(0x7fffff))-(fixed" << n << "&ivec2(0x800000));\n";
++            continue;
++        }
+         if (!tev_stage_samples(tev_pipeline, i)) continue;
+         const auto& stage_indirect = indirect.stages[i];
+         if (indirect_coordinate(stage_indirect)) {
+@@ -485,10 +509,15 @@ std::string gles_fragment_source(const TevPipeline& tev_pipeline, const std::str
+                           ",0))),dFdy(" + unmodified + "*vec2(textureSize(uGxTexture" + map + ",0))),uGxSamplerLod[" + map + "]))"
+                     : "textureGrad(uGxTexture" + map + "," + uv + ",dFdx(" + unmodified + "),dFdy(" + unmodified + "))";
+             }
+-            fragment << "    ivec2 fixed" << i << "=(" << indirect_wrap_glsl(stage_indirect, "base" + std::to_string(i)) << "+offset" << i << ")&ivec2(0xffffff);\n"
++            fragment << "    ivec2 fixed" << i << "=(" << (stage_indirect.add_prev ? "gxPrevUV+" : "")
++                << indirect_wrap_glsl(stage_indirect, "base" + std::to_string(i)) << "+offset" << i << ")&ivec2(0xffffff);\n"
+                 << "    fixed" << i << "=(fixed" << i << "&ivec2(0x7fffff))-(fixed" << i << "&ivec2(0x800000));\n"
++                << (adds_previous ? "    gxPrevUV=fixed" + std::to_string(i) + ";\n" : std::string())
+                 << "    samples[" << i << "]=gxQuantize(" << sampled << ");\n";
+         } else {
++            if (adds_previous)
++                fragment << "    gxPrevUV=ivec2((gx_tex" << unsigned(stage.texture_coord) << ".xy/gx_tex" << unsigned(stage.texture_coord)
++                         << ".z)*uGxCoordinateScale[" << i << "]*uGxImageSize[" << i << "]*128.0);\n";
+             fragment << "    samples[" << i << "]=gxQuantize(" << sample_expression(stage.texture_map,
+                 "(gx_tex" + std::to_string(stage.texture_coord) + ".xy/gx_tex" + std::to_string(stage.texture_coord) +
+                 ".z)*uGxCoordinateScale[" + std::to_string(i) + "]") << ");\n";
+diff --git a/third_party/starlet/src/gx/fast_shader.cpp b/third_party/starlet/src/gx/fast_shader.cpp
+index 5426de9..734e06a 100644
+--- a/third_party/starlet/src/gx/fast_shader.cpp
++++ b/third_party/starlet/src/gx/fast_shader.cpp
+@@ -170,6 +170,9 @@ std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot&
+         unit_color[i] = !(wide_registers & (1u << (2 * i)));
+         unit_alpha[i] = !(wide_registers & (1u << (2 * i + 1)));
+     }
++    // The coordinate of the last sampling stage, which a stage with add_prev adds (S17.7).
++    const bool adds_previous = indirect_adds_previous(indirect);
++    if (adds_previous) f << "    ivec2 gxPrevUV=ivec2(0);\n";
+     for (unsigned i = 0; i < tev.stage_count; ++i) {
+         const auto& stage = tev.stages[i];
+         f << "    { // stage " << i << "\n";
+@@ -186,10 +189,14 @@ std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot&
+                       << ",uGxIndirectRows[" << (s.matrix - 1) * 2 << "],uGxIndirectRows[" << (s.matrix - 1) * 2 + 1 << "],"
+                       << indirect_bias_glsl(s) << ");\n";
+                 else f << "        ivec2 offset=ivec2(0);\n";
+-                f << "        ivec2 fixedUV=(" << indirect_wrap_glsl(s, "base") << "+offset)&ivec2(0xffffff);\n"
++                f << "        ivec2 fixedUV=(" << (s.add_prev ? "gxPrevUV+" : "") << indirect_wrap_glsl(s, "base") << "+offset)&ivec2(0xffffff);\n"
+                   << "        fixedUV=(fixedUV&ivec2(0x7fffff))-(fixedUV&ivec2(0x800000));\n";
++                if (adds_previous) f << "        gxPrevUV=fixedUV;\n";
+                 uv = "vec2(fixedUV)/(128.0*uGxImageSize[" + std::to_string(i) + "])";
+-            } else uv = uv_of(stage.texture_coord) + "*uGxCoordinateScale[" + std::to_string(i) + "]";
++            } else {
++                uv = uv_of(stage.texture_coord) + "*uGxCoordinateScale[" + std::to_string(i) + "]";
++                if (adds_previous) f << "        gxPrevUV=ivec2(" << uv << "*uGxImageSize[" << i << "]*128.0);\n";
++            }
+             auto sampled = sample(stage.texture_map, uv);
+             if (indirect_coordinate(s) && s.lod_unmodified) {
+                 const auto unmodified = uv_of(stage.texture_coord) + "*uGxCoordinateScale[" + std::to_string(i) + "]";
+@@ -200,7 +207,20 @@ std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot&
+             }
+             if (z_lookup) f << "        gxZLookup=ivec4(" << sampled << "*255.0+0.5);\n        vec4 tex=vec4(0.0);\n";
+             else f << "        vec4 tex=" << sampled << "." << swizzle(stage.texture_swap) << ";\n";
+-        } else f << "        vec4 tex=vec4(" << (use.constant_texture && tev.disabled_texture ? "1.0" : "0.0") << ");\n";
++        } else {
++            const auto& s = indirect.stages[i];
++            if (adds_previous && indirect_coordinate(s)) {
++                f << "        ivec2 base=ivec2(" << uv_of(stage.texture_coord) << "*uGxCoordinateScale[" << i << "]*uGxImageSize[" << i << "]*128.0);\n";
++                if (s.matrix)
++                    f << "        ivec2 offset=gxIndirectOffset(" << indirect_sample_glsl(s, "indirectSample" + std::to_string(unsigned(s.lookup)))
++                      << ",uGxIndirectRows[" << (s.matrix - 1) * 2 << "],uGxIndirectRows[" << (s.matrix - 1) * 2 + 1 << "],"
++                      << indirect_bias_glsl(s) << ");\n";
++                else f << "        ivec2 offset=ivec2(0);\n";
++                f << "        ivec2 fixedUV=(" << (s.add_prev ? "gxPrevUV+" : "") << indirect_wrap_glsl(s, "base") << "+offset)&ivec2(0xffffff);\n"
++                  << "        gxPrevUV=(fixedUV&ivec2(0x7fffff))-(fixedUV&ivec2(0x800000));\n";
++            }
++            f << "        vec4 tex=vec4(" << (use.constant_texture && tev.disabled_texture ? "1.0" : "0.0") << ");\n";
++        }
+         f << "        vec4 ras=" << (stage.raster == TevRaster::zero ? std::string("vec4(0.0)")
+                                      : "gx_color" + std::to_string(code(stage.raster)) + "." + swizzle(stage.raster_swap)) << ";\n"
+           << "        vec3 kc=" << konst(stage.color_konst, false) << ";\n"
+diff --git a/third_party/starlet/src/gx/gles/direct.cpp b/third_party/starlet/src/gx/gles/direct.cpp
+index d49461e..9374501 100644
+--- a/third_party/starlet/src/gx/gles/direct.cpp
++++ b/third_party/starlet/src/gx/gles/direct.cpp
+@@ -235,11 +235,14 @@ std::size_t palette_bytes(TextureFormat format) {
+ }
+ 
+ struct GlesDirect::Impl {
+-    struct Program {
+-        std::vector<std::uint32_t> words;
+-        std::uint64_t hash = 0;
+-        std::shared_ptr<const DirectProgram> plan;
++    struct Program;
++    // A linked GL program and the uniform values it holds. The game's states name many more
++    // programs than they have distinct sources (some 460 of 72 in a minute of play), so programs
++    // of the same sources share one: a compile each would stall the frames that first draw them.
++    // GL thread.
++    struct Linked {
+         GLuint name = 0;
++        const Program* user = nullptr; // Whose uniforms it last took.
+         std::array<Cached<TevSignedColor>, 4> registers{};
+         std::array<Cached<TevColor>, 4> konst{};
+         std::array<Cached<std::array<float, 2>>, 16> scales{}, image_sizes{};
+@@ -255,6 +258,23 @@ struct GlesDirect::Impl {
+         Cached<std::array<float, 1>> fog_center;
+         Cached<std::array<float, 10>> fog_table;
+         Cached<std::array<std::uint32_t, 1>> z_bias;
++    };
++    std::unordered_map<std::uint64_t, std::shared_ptr<Linked>> linked;
++    static std::uint64_t source_key(const std::string& vertex, const std::string& fragment) {
++        std::uint64_t h = 14695981039346656037ull;
++        for (const auto* text : {&vertex, &fragment}) {
++            for (unsigned char ch : *text) { h ^= ch; h *= 1099511628211ull; }
++            h ^= 0xff; h *= 1099511628211ull;
++        }
++        return h;
++    }
++    struct Program {
++        std::vector<std::uint32_t> words;
++        std::uint64_t hash = 0;
++        std::shared_ptr<const DirectProgram> plan;
++        // GL thread: the linked program, shared with every program of the same sources.
++        GLuint name = 0;
++        std::shared_ptr<Linked> linked;
+         std::uint64_t used = 0, segment = 0;
+         // Small draws of a batchable program use its batched variant; see draw_batched.
+         bool batchable = false;
+@@ -984,8 +1004,9 @@ struct GlesDirect::Impl {
+             if (uniform_alignment <= 0) uniform_alignment = 256;
+             glGenVertexArrays(1, &vao); glGenBuffers(1, &vbo); glGenBuffers(1, &ibo); glGenBuffers(1, &ubo); glGenBuffers(1, &dynamic_vbo);
+             glBindVertexArray(vao); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo); glBindVertexArray(0);
+-            program_cache = std::make_unique<GlesProgramCache>(limits.program_cache);
+-            internal_cache = std::make_unique<GlesProgramCache>(program_cache->enabled() ? limits.program_cache + "/internal" : "");
++            program_cache = std::make_unique<GlesProgramCache>(limits.program_cache, limits.memory_programs);
++            internal_cache = std::make_unique<GlesProgramCache>(program_cache->enabled() ? limits.program_cache + "/internal" : "",
++                                                                limits.memory_programs);
+             gl_check("direct renderer initialization");
+             if (limits.shading == DirectShading::fast && program_cache->enabled() && limits.background_programs)
+                 builder = std::make_unique<GlesProgramBuilder>(*program_cache, limits.program_lists, fetch, 2u, limits.builder_policy,
+@@ -1001,7 +1022,7 @@ struct GlesDirect::Impl {
+             run_gl([this] {
+                 for (auto& op : pending) op();
+                 for (auto& op : retiring) op();
+-                for (const auto& p : programs) if (p->name) glDeleteProgram(p->name);
++                for (const auto& entry : linked) if (entry.second) glDeleteProgram(entry.second->name);
+                 for (const auto& t : textures) if (t->name) glDeleteTextures(1, &t->name);
+                 for (const auto& s : samplers) glDeleteSamplers(1, &s.second);
+                 for (const auto& c : copies) { glDeleteFramebuffers(1, &c.second.framebuffer); glDeleteTextures(1, &c.second.texture); }
+@@ -1273,42 +1294,48 @@ struct GlesDirect::Impl {
+     // GL thread.
+     void link_program(Program& p) {
+         const auto start = std::chrono::steady_clock::now();
+-        p.name = gx::link_program(p.plan->vertex, p.plan->fragment, *program_cache);
+         // Programs are listed when first linked: for a drawn record or a warm-up (see warm).
+         if (program_list) program_list->record(p.words);
++        auto& shared = linked[source_key(p.plan->vertex, p.plan->fragment)];
++        if (shared) { p.linked = shared; p.name = shared->name; return; }
++        const auto fresh = std::make_shared<Linked>();
++        fresh->name = gx::link_program(p.plan->vertex, p.plan->fragment, *program_cache);
++        p.linked = fresh; p.name = fresh->name;
+         link_us += std::uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+         const auto block = glGetUniformBlockIndex(p.name, "GXTransform");
+         if (block == GL_INVALID_INDEX) throw std::runtime_error("missing GX transform uniform block");
+         glUniformBlockBinding(p.name, block, 0); glUseProgram(p.name);
+         auto location = [&](const std::string& name) { return glGetUniformLocation(p.name, name.c_str()); };
+         for (unsigned i = 0; i < 4; ++i) {
+-            p.registers[i].location = location("uGxTevRegisters[" + std::to_string(i) + "]");
+-            p.konst[i].location = location("uGxTevKonst[" + std::to_string(i) + "]");
+-            p.indirect_scales[i].location = location("uGxIndirectScale[" + std::to_string(i) + "]");
++            p.linked->registers[i].location = location("uGxTevRegisters[" + std::to_string(i) + "]");
++            p.linked->konst[i].location = location("uGxTevKonst[" + std::to_string(i) + "]");
++            p.linked->indirect_scales[i].location = location("uGxIndirectScale[" + std::to_string(i) + "]");
+         }
+         for (unsigned i = 0; i < 16; ++i) {
+-            p.scales[i].location = location("uGxCoordinateScale[" + std::to_string(i) + "]");
+-            p.image_sizes[i].location = location("uGxImageSize[" + std::to_string(i) + "]");
+-        }
+-        for (unsigned i = 0; i < 6; ++i) p.indirect_rows[i].location = location("uGxIndirectRows[" + std::to_string(i) + "]");
+-        for (unsigned i = 0; i < 8; ++i) p.sampler_lod[i].location = location("uGxSamplerLod[" + std::to_string(i) + "]");
+-        for (unsigned i = 0; i < 8; ++i) p.bias[i].location = location("uGxSamplerBias[" + std::to_string(i) + "]");
+-        p.constant_alpha.location = location("uGxConstantAlpha");
+-        p.fog.location = location("uGxFog");
+-        p.fog_color.location = location("uGxFogColor");
+-        p.fog_center.location = location("uGxFogCenter");
+-        p.fog_table.location = location("uGxFogTable[0]");
+-        p.alpha.location = location("uGxTevAlphaRef");
+-        p.pixel.location = location("uGxPixel");
+-        p.z_bias.location = location("uGxZBias");
++            p.linked->scales[i].location = location("uGxCoordinateScale[" + std::to_string(i) + "]");
++            p.linked->image_sizes[i].location = location("uGxImageSize[" + std::to_string(i) + "]");
++        }
++        for (unsigned i = 0; i < 6; ++i) p.linked->indirect_rows[i].location = location("uGxIndirectRows[" + std::to_string(i) + "]");
++        for (unsigned i = 0; i < 8; ++i) p.linked->sampler_lod[i].location = location("uGxSamplerLod[" + std::to_string(i) + "]");
++        for (unsigned i = 0; i < 8; ++i) p.linked->bias[i].location = location("uGxSamplerBias[" + std::to_string(i) + "]");
++        p.linked->constant_alpha.location = location("uGxConstantAlpha");
++        p.linked->fog.location = location("uGxFog");
++        p.linked->fog_color.location = location("uGxFogColor");
++        p.linked->fog_center.location = location("uGxFogCenter");
++        p.linked->fog_table.location = location("uGxFogTable[0]");
++        p.linked->alpha.location = location("uGxTevAlphaRef");
++        p.linked->pixel.location = location("uGxPixel");
++        p.linked->z_bias.location = location("uGxZBias");
+         for (unsigned i = 0; i < 8; ++i) glUniform1i(location("uGxTexture" + std::to_string(i)), i);
+         gl_check("direct GX program");
++        shared = fresh;
+     }
+     // GL thread: links p once its binary can be loaded. Without one, the builder compiles it
+     // while draws using p are skipped, instead of stalling frames on the compile.
+     bool ready(Program& p) {
+         if (p.unbuilt == gl_segments || p.rejected) return false;
+         const auto& v = p.plan->vertex; const auto& f = p.plan->fragment;
++        if (const auto found = linked.find(source_key(v, f)); found != linked.end() && found->second) { link_program(p); return true; }
+         const auto now = std::chrono::steady_clock::now();
+         bool fallback = false;
+         if (builder && builder->running() && !program_cache->contains(v, f) && !(p.requested && !builder->building(v, f))) {
+@@ -1380,9 +1407,10 @@ struct GlesDirect::Impl {
+             if (batch.program == oldest->get()) batch.valid = false;
+             for (auto& ways : state_plans) for (auto& cached : ways) if (cached.program == oldest->get()) cached.program = nullptr;
+             forget_program(oldest->get());
+-            // Queued segments may still draw with it; the GL thread deletes it after them.
++            // Queued segments may still draw with it; the GL thread lets go of it after them. Its
++            // GL program stays for the next program of the same sources.
+             std::shared_ptr<Program> retired(oldest->release());
+-            retiring.push_back([retired] { if (retired->name) glDeleteProgram(retired->name); });
++            retiring.push_back([retired] {});
+             programs.erase(oldest);
+             last_program.valid = false;
+         }
+@@ -3432,60 +3460,60 @@ struct GlesDirect::Impl {
+     void apply_fast_uniforms(Program& p, const DrawStateView& s, std::uint16_t changes) {
+         if (changes & tev_colors) for (unsigned i = 0; i < 4; ++i) {
+             const auto& r = s.tev.registers[i]; const auto& k = s.tev.konst[i];
+-            if (p.registers[i].update(r)) glUniform4f(p.registers[i].location, r[0] / 255.0f, r[1] / 255.0f, r[2] / 255.0f, r[3] / 255.0f);
+-            if (p.konst[i].update(k)) glUniform4f(p.konst[i].location, k[0] / 255.0f, k[1] / 255.0f, k[2] / 255.0f, k[3] / 255.0f);
++            if (p.linked->registers[i].update(r)) glUniform4f(p.linked->registers[i].location, r[0] / 255.0f, r[1] / 255.0f, r[2] / 255.0f, r[3] / 255.0f);
++            if (p.linked->konst[i].update(k)) glUniform4f(p.linked->konst[i].location, k[0] / 255.0f, k[1] / 255.0f, k[2] / 255.0f, k[3] / 255.0f);
+         }
+-        if ((changes & alpha_reference) && p.alpha.update(s.tev.alpha_reference)) glUniform2i(p.alpha.location, s.tev.alpha_reference[0], s.tev.alpha_reference[1]);
+-        if ((changes & z_bias) && p.plan->z_texture.op && p.z_bias.update({{s.tev.z_texture_bias}})) glUniform1ui(p.z_bias.location, s.tev.z_texture_bias);
+-        if ((changes & constant_alpha) && p.plan->constant_alpha && p.constant_alpha.update(s.constant_alpha))
+-            glUniform3f(p.constant_alpha.location, s.constant_alpha[0], s.constant_alpha[1], s.constant_alpha[2]);
++        if ((changes & alpha_reference) && p.linked->alpha.update(s.tev.alpha_reference)) glUniform2i(p.linked->alpha.location, s.tev.alpha_reference[0], s.tev.alpha_reference[1]);
++        if ((changes & z_bias) && p.plan->z_texture.op && p.linked->z_bias.update({{s.tev.z_texture_bias}})) glUniform1ui(p.linked->z_bias.location, s.tev.z_texture_bias);
++        if ((changes & constant_alpha) && p.plan->constant_alpha && p.linked->constant_alpha.update(s.constant_alpha))
++            glUniform3f(p.linked->constant_alpha.location, s.constant_alpha[0], s.constant_alpha[1], s.constant_alpha[2]);
+         if ((changes & fog_parameters) && (p.plan->fog & 7)) {
+             const auto& fog = s.raster.fog;
+-            if (p.fog.update(fog.parameters)) glUniform4fv(p.fog.location, 1, fog.parameters.data());
+-            if (p.fog_color.update(fog.color)) glUniform3fv(p.fog_color.location, 1, fog.color.data());
++            if (p.linked->fog.update(fog.parameters)) glUniform4fv(p.linked->fog.location, 1, fog.parameters.data());
++            if (p.linked->fog_color.update(fog.color)) glUniform3fv(p.linked->fog_color.location, 1, fog.color.data());
+             // Programs read a table entry every 32 rendered pixels.
+             const float center = fog.center / target.divisor;
+             std::array<float, 10> table;
+             for (int i = 0; i < 10; ++i) table[i] = fog.table[std::min((i + 1) * target.divisor - 1, 9)];
+-            if (p.fog_center.update({{center}})) glUniform1f(p.fog_center.location, center);
+-            if (p.fog_table.update(table)) glUniform1fv(p.fog_table.location, 10, table.data());
++            if (p.linked->fog_center.update({{center}})) glUniform1f(p.linked->fog_center.location, center);
++            if (p.linked->fog_table.update(table)) glUniform1fv(p.linked->fog_table.location, 10, table.data());
+         }
+-        if (changes & coordinate_scales) for (unsigned i = 0; i < 16; ++i) if (p.scales[i].update(s.coordinate_scale[i]))
+-            glUniform2f(p.scales[i].location, s.coordinate_scale[i][0], s.coordinate_scale[i][1]);
++        if (changes & coordinate_scales) for (unsigned i = 0; i < 16; ++i) if (p.linked->scales[i].update(s.coordinate_scale[i]))
++            glUniform2f(p.linked->scales[i].location, s.coordinate_scale[i][0], s.coordinate_scale[i][1]);
+         if ((changes & indirect) && p.plan->indirect.lookup_mask) {
+-            for (unsigned i = 0; i < 16; ++i) if (p.image_sizes[i].update(s.image_size[i]))
+-                glUniform2f(p.image_sizes[i].location, s.image_size[i][0], s.image_size[i][1]);
+-            for (unsigned i = 0; i < 4; ++i) if (p.indirect_scales[i].update(s.indirect_scale[i]))
+-                glUniform4f(p.indirect_scales[i].location, s.indirect_scale[i][0], s.indirect_scale[i][1], s.indirect_scale[i][2], s.indirect_scale[i][3]);
+-            for (unsigned i = 0; i < 6; ++i) if (p.indirect_rows[i].update(s.indirect_rows[i]))
+-                glUniform4i(p.indirect_rows[i].location, s.indirect_rows[i][0], s.indirect_rows[i][1], s.indirect_rows[i][2], s.indirect_rows[i][3]);
++            for (unsigned i = 0; i < 16; ++i) if (p.linked->image_sizes[i].update(s.image_size[i]))
++                glUniform2f(p.linked->image_sizes[i].location, s.image_size[i][0], s.image_size[i][1]);
++            for (unsigned i = 0; i < 4; ++i) if (p.linked->indirect_scales[i].update(s.indirect_scale[i]))
++                glUniform4f(p.linked->indirect_scales[i].location, s.indirect_scale[i][0], s.indirect_scale[i][1], s.indirect_scale[i][2], s.indirect_scale[i][3]);
++            for (unsigned i = 0; i < 6; ++i) if (p.linked->indirect_rows[i].update(s.indirect_rows[i]))
++                glUniform4i(p.linked->indirect_rows[i].location, s.indirect_rows[i][0], s.indirect_rows[i][1], s.indirect_rows[i][2], s.indirect_rows[i][3]);
+         }
+-        if (changes & lod_bias) for (unsigned map = 0; map < 8; ++map) if ((p.plan->biased_maps & (1u << map)) && p.bias[map].update({{s.sampler_lod[map][0]}}))
+-            glUniform1f(p.bias[map].location, s.sampler_lod[map][0]);
++        if (changes & lod_bias) for (unsigned map = 0; map < 8; ++map) if ((p.plan->biased_maps & (1u << map)) && p.linked->bias[map].update({{s.sampler_lod[map][0]}}))
++            glUniform1f(p.linked->bias[map].location, s.sampler_lod[map][0]);
+     }
+     void apply_uniforms(Program& p, const DrawStateView& s, std::uint16_t changes) {
+         if (p.plan->fast) return apply_fast_uniforms(p, s, changes);
+         for (unsigned i = 0; i < 4; ++i) {
+             const auto& r = s.tev.registers[i]; const auto& k = s.tev.konst[i];
+-            if (p.registers[i].update(r)) glUniform4i(p.registers[i].location, r[0], r[1], r[2], r[3]);
+-            if (p.konst[i].update(k)) glUniform4i(p.konst[i].location, k[0], k[1], k[2], k[3]);
+-        }
+-        if (p.plan->rgba6 && p.pixel.update(s.pixel_controls))
+-            glUniform4ui(p.pixel.location, s.pixel_controls[0], s.pixel_controls[1], s.pixel_controls[2], s.pixel_controls[3]);
+-        if (p.alpha.update(s.tev.alpha_reference)) glUniform2i(p.alpha.location, s.tev.alpha_reference[0], s.tev.alpha_reference[1]);
+-        if (p.plan->z_texture.op && p.z_bias.update({{s.tev.z_texture_bias}})) glUniform1ui(p.z_bias.location, s.tev.z_texture_bias);
+-        for (unsigned i = 0; i < 16; ++i) if (p.scales[i].update(s.coordinate_scale[i]))
+-            glUniform2f(p.scales[i].location, s.coordinate_scale[i][0], s.coordinate_scale[i][1]);
++            if (p.linked->registers[i].update(r)) glUniform4i(p.linked->registers[i].location, r[0], r[1], r[2], r[3]);
++            if (p.linked->konst[i].update(k)) glUniform4i(p.linked->konst[i].location, k[0], k[1], k[2], k[3]);
++        }
++        if (p.plan->rgba6 && p.linked->pixel.update(s.pixel_controls))
++            glUniform4ui(p.linked->pixel.location, s.pixel_controls[0], s.pixel_controls[1], s.pixel_controls[2], s.pixel_controls[3]);
++        if (p.linked->alpha.update(s.tev.alpha_reference)) glUniform2i(p.linked->alpha.location, s.tev.alpha_reference[0], s.tev.alpha_reference[1]);
++        if (p.plan->z_texture.op && p.linked->z_bias.update({{s.tev.z_texture_bias}})) glUniform1ui(p.linked->z_bias.location, s.tev.z_texture_bias);
++        for (unsigned i = 0; i < 16; ++i) if (p.linked->scales[i].update(s.coordinate_scale[i]))
++            glUniform2f(p.linked->scales[i].location, s.coordinate_scale[i][0], s.coordinate_scale[i][1]);
+         if (p.plan->indirect.lookup_mask) {
+-            for (unsigned i = 0; i < 16; ++i) if (p.image_sizes[i].update(s.image_size[i]))
+-                glUniform2f(p.image_sizes[i].location, s.image_size[i][0], s.image_size[i][1]);
+-            for (unsigned i = 0; i < 4; ++i) if (p.indirect_scales[i].update(s.indirect_scale[i]))
+-                glUniform4f(p.indirect_scales[i].location, s.indirect_scale[i][0], s.indirect_scale[i][1], s.indirect_scale[i][2], s.indirect_scale[i][3]);
+-            for (unsigned i = 0; i < 6; ++i) if (p.indirect_rows[i].update(s.indirect_rows[i]))
+-                glUniform4i(p.indirect_rows[i].location, s.indirect_rows[i][0], s.indirect_rows[i][1], s.indirect_rows[i][2], s.indirect_rows[i][3]);
++            for (unsigned i = 0; i < 16; ++i) if (p.linked->image_sizes[i].update(s.image_size[i]))
++                glUniform2f(p.linked->image_sizes[i].location, s.image_size[i][0], s.image_size[i][1]);
++            for (unsigned i = 0; i < 4; ++i) if (p.linked->indirect_scales[i].update(s.indirect_scale[i]))
++                glUniform4f(p.linked->indirect_scales[i].location, s.indirect_scale[i][0], s.indirect_scale[i][1], s.indirect_scale[i][2], s.indirect_scale[i][3]);
++            for (unsigned i = 0; i < 6; ++i) if (p.linked->indirect_rows[i].update(s.indirect_rows[i]))
++                glUniform4i(p.linked->indirect_rows[i].location, s.indirect_rows[i][0], s.indirect_rows[i][1], s.indirect_rows[i][2], s.indirect_rows[i][3]);
+         }
+-        for (unsigned map = 0; map < 8; ++map) if ((p.plan->maps & (1u << map)) && p.sampler_lod[map].update(s.sampler_lod[map]))
+-            glUniform4f(p.sampler_lod[map].location, s.sampler_lod[map][0], s.sampler_lod[map][1], s.sampler_lod[map][2], s.sampler_lod[map][3]);
++        for (unsigned map = 0; map < 8; ++map) if ((p.plan->maps & (1u << map)) && p.linked->sampler_lod[map].update(s.sampler_lod[map]))
++            glUniform4f(p.linked->sampler_lod[map].location, s.sampler_lod[map][0], s.sampler_lod[map][1], s.sampler_lod[map][2], s.sampler_lod[map][3]);
+     }
+     void flush(bool drop = false) {
+         if (records.empty() && pending.empty() && retiring.empty() && warming.empty()) { reset_segment(); return; }
+@@ -3547,15 +3575,15 @@ struct GlesDirect::Impl {
+         glDisable(GL_BLEND);
+         if (r.depth_test && r.depth_write) { glDepthMask(GL_FALSE); glDepthFunc(GL_EQUAL); }
+         const std::array<float, 3> constant{{s.constant_alpha[0], 0.0f, 0.0f}};
+-        if (p.constant_alpha.update(constant)) glUniform3f(p.constant_alpha.location, constant[0], constant[1], constant[2]);
++        if (p.linked->constant_alpha.update(constant)) glUniform3f(p.linked->constant_alpha.location, constant[0], constant[1], constant[2]);
+     }
+     void end_alpha_pass(Program& p, const DrawStateView& s) {
+         const auto& r = s.raster;
+         glColorMask(gl.color_mask[0], gl.color_mask[0], gl.color_mask[0], gl.color_mask[1]);
+         glEnable(GL_BLEND);
+         if (r.depth_test && r.depth_write) { glDepthMask(GL_TRUE); glDepthFunc(gl.depth_func); }
+-        if (p.constant_alpha.update(s.constant_alpha))
+-            glUniform3f(p.constant_alpha.location, s.constant_alpha[0], s.constant_alpha[1], s.constant_alpha[2]);
++        if (p.linked->constant_alpha.update(s.constant_alpha))
++            glUniform3f(p.linked->constant_alpha.location, s.constant_alpha[0], s.constant_alpha[1], s.constant_alpha[2]);
+     }
+     void draw_segment(const Segment& seg) {
+         ++gl_segments;
+@@ -3629,6 +3657,8 @@ struct GlesDirect::Impl {
+             }
+             if (program != r.program) {
+                 glUseProgram(r.program->name); program = r.program;
++                // Another program of the same sources may have set the uniforms since.
++                if (auto& user = r.program->linked->user; user != r.program) { r.program->uniform_chain_valid = false; user = r.program; }
+             }
+             const auto vertex_array = r.resident ? geometry_vao(r.geometry.buffer, r.geometry.format, r.geometry.split) : vao;
+             if (bound_vao != vertex_array) { glBindVertexArray(vertex_array); bound_vao = vertex_array; }
+@@ -3684,7 +3714,10 @@ struct GlesDirect::Impl {
+                                         reinterpret_cast<const void*>(std::uintptr_t{r.first} * 4));
+                 }
+             };
+-            submit();
++            // STARLET_GL_NO_SUBMIT=1 (measurement): every state change reaches the driver but no
++            // draw call does, which leaves a software rasteriser's cost out of the GL thread.
++            static const bool no_submit = std::getenv("STARLET_GL_NO_SUBMIT") != nullptr;
++            if (!no_submit) submit();
+             ++stats.submissions;
+             if (s.raster.alpha_factors == 2 && r.program->plan->constant_alpha && s.constant_alpha[0] != 0) {
+                 alpha_pass(*r.program, s);
+@@ -3787,6 +3820,9 @@ bool link_unready_program(bool requested, std::chrono::milliseconds waited, unsi
+ void GlesDirect::build_programs_in_background() {
+     if (impl_->builder) impl_->builder->background();
+ }
++void GlesDirect::prebuild_programs(const std::function<void(std::size_t, std::size_t)>& progress) {
++    if (impl_->builder) impl_->run_gl([this, &progress] { impl_->builder->build_listed(progress); }, true);
++}
+ 
+ GlesDirectStats GlesDirect::stats() const {
+     auto result = impl_->stats;
+diff --git a/third_party/starlet/src/gx/gles/program_builder.cpp b/third_party/starlet/src/gx/gles/program_builder.cpp
+index bbe2a28..dd0dc32 100644
+--- a/third_party/starlet/src/gx/gles/program_builder.cpp
++++ b/third_party/starlet/src/gx/gles/program_builder.cpp
+@@ -16,6 +16,24 @@
+ #include <unistd.h>
+ #endif
+ 
++#include "starlet/thread_role.hpp"
++
++#if defined(__SWITCH__)
++// Linked statically: Mesa's libEGL, the one SDL draws with.
++extern "C" {
++void* eglGetCurrentDisplay();
++void* eglGetCurrentContext();
++unsigned eglQueryContext(void*, void*, std::int32_t, std::int32_t*);
++unsigned eglChooseConfig(void*, const std::int32_t*, void**, std::int32_t, std::int32_t*);
++void* eglCreateContext(void*, void*, void*, const std::int32_t*);
++void* eglCreatePbufferSurface(void*, void*, const std::int32_t*);
++unsigned eglMakeCurrent(void*, void*, void*, void*);
++unsigned eglDestroyContext(void*, void*);
++unsigned eglDestroySurface(void*, void*);
++const char* eglQueryString(void*, std::int32_t);
++}
++#endif
++
+ namespace starlet::gx {
+ namespace {
+ // EGL 1.5 names and values; libEGL is the one SDL already loaded, found at run time.
+@@ -47,14 +65,36 @@ struct GlesProgramBuilder::Context {
+ 
+     // A context sharing objects with the current one: surfaceless where offered, else on a small pbuffer.
+     bool create() {
++#if defined(__SWITCH__)
++        auto load = [](auto& function, const char* name) {
++            static const struct { const char* name; void* address; } table[] = {
++                {"eglGetCurrentDisplay", reinterpret_cast<void*>(&eglGetCurrentDisplay)},
++                {"eglGetCurrentContext", reinterpret_cast<void*>(&eglGetCurrentContext)},
++                {"eglQueryContext", reinterpret_cast<void*>(&eglQueryContext)},
++                {"eglChooseConfig", reinterpret_cast<void*>(&eglChooseConfig)},
++                {"eglCreateContext", reinterpret_cast<void*>(&eglCreateContext)},
++                {"eglCreatePbufferSurface", reinterpret_cast<void*>(&eglCreatePbufferSurface)},
++                {"eglMakeCurrent", reinterpret_cast<void*>(&eglMakeCurrent)},
++                {"eglDestroyContext", reinterpret_cast<void*>(&eglDestroyContext)},
++                {"eglDestroySurface", reinterpret_cast<void*>(&eglDestroySurface)},
++                {"eglQueryString", reinterpret_cast<void*>(&eglQueryString)},
++            };
++            for (const auto& entry : table)
++                if (!std::strcmp(entry.name, name))
++                    function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(entry.address);
++            return function != nullptr;
++        };
++#else
+         void* library = nullptr;
+-        for (const char* name : {"libEGL.so.1", "libEGL.so"})
++        for (const char* name : {"libEGL.so.1", "libEGL.so", "libEGL.dylib"})
+             if ((library = dlopen(name, RTLD_NOW | RTLD_NOLOAD)) != nullptr) break;
+-        if (!library) return false;
++        // A libEGL linked into the program (ANGLE on a Mac) is found among its symbols.
++        if (!library) library = RTLD_DEFAULT;
+         auto load = [library](auto& function, const char* name) {
+             function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(dlsym(library, name));
+             return function != nullptr;
+         };
++#endif
+         if (!load(current_display, "eglGetCurrentDisplay") || !load(current_context, "eglGetCurrentContext") ||
+             !load(query_context, "eglQueryContext") || !load(choose_config, "eglChooseConfig") ||
+             !load(create_context, "eglCreateContext") || !load(create_pbuffer, "eglCreatePbufferSurface") ||
+@@ -105,11 +145,15 @@ GlesProgramBuilder::GlesProgramBuilder(GlesProgramCache& cache, std::vector<std:
+                                        GlesProgramBuilderPolicy policy, GlesInternalPrograms internal)
+     : cache_(cache), lists_(std::move(lists)), fetch_(fetch), policy_(policy), internal_(std::move(internal)), start_(std::chrono::steady_clock::now()) {
+     if (!cache_.enabled()) return;
++    if (policy_.inline_build) return;
+     for (unsigned i = 0; i < std::max(workers, 1u); ++i) {
+         auto context = std::make_unique<Context>();
+         if (!context->create()) break;
+         contexts_.push_back(std::move(context));
+     }
++    if (contexts_.empty()) std::fprintf(stderr, "Shader builder: no context sharing the renderer's; the GL thread compiles\n");
++    else std::printf("Shader builder: %zu threads%s\n", contexts_.size(), cache_.in_memory() ? ", programs kept in memory" : "");
++    std::fflush(stdout);
+     for (unsigned i = 0; i < contexts_.size(); ++i) threads_.emplace_back([this, i] { work(i); });
+ }
+ 
+@@ -188,7 +232,21 @@ void GlesProgramBuilder::build(GlesProgramCache& cache, const std::string& verte
+                                std::atomic<std::size_t>& count) {
+     if (cache.contains(vertex, fragment)) return;
+     try {
+-        glDeleteProgram(link_program(vertex, fragment, cache));
++        const auto program = link_program(vertex, fragment, cache);
++        if (warm_) {
++            // Drivers finish a program at its first draw (nouveau generates its code there, some
++            // 10 to 40 ms): an empty triangle now takes that out of the game's frames.
++            glUseProgram(program);
++            for (int i = 0; i < 8; ++i) {
++                const char name[] = {'u', 'G', 'x', 'T', 'e', 'x', 't', 'u', 'r', 'e', char('0' + i), 0};
++                const auto location = glGetUniformLocation(program, name);
++                if (location >= 0) glUniform1i(location, i);
++            }
++            glDrawArrays(GL_TRIANGLES, 0, 3);
++            while (glGetError() != GL_NO_ERROR) {}
++        }
++        if (cache.in_memory()) cache.keep(program, vertex, fragment);
++        else glDeleteProgram(program);
+         ++count;
+     } catch (const std::exception& e) {
+         if (++failed_ <= 4) std::fprintf(stderr, "Shader build failed: %s\n", e.what());
+@@ -257,7 +315,69 @@ void GlesProgramBuilder::plan() {
+     }
+ }
+ 
++void GlesProgramBuilder::build_entry(const Entry& entry) {
++    if (entry.internal) {
++        if (const auto p = internal_.sources(entry.words)) build(*internal_.cache, p->vertex, p->fragment, internal_built_);
++    } else try {
++        State state;
++        VertexLayout layout;
++        std::uint8_t latched = 0;
++        DirectProgramResult planned;
++        if (direct_program_state(entry.words, state, layout, &latched) &&
++            (planned = plan_direct_program(state, layout, fetch_, DirectShading::fast, entry.batched, entry.batched ? 0 : latched,
++                                           entry.instanced, entry.options)))
++            build(cache_, planned.program->vertex, planned.program->fragment, built_);
++    } catch (const std::exception&) {
++        ++failed_;
++    }
++}
++
++void GlesProgramBuilder::build_listed(const std::function<void(std::size_t, std::size_t)>& progress) {
++    if (!policy_.inline_build || !cache_.in_memory() || planned_) return;
++    plan();
++    planned_ = true;
++    // A small target, an empty vertex array and zeroed uniform blocks for the warming draws; the
++    // progress callback may draw to the window in between.
++    GLuint framebuffer = 0, texture = 0, vertex_array = 0, uniforms = 0;
++    GLint viewport[4] = {};
++    glGetIntegerv(GL_VIEWPORT, viewport);
++    glGenFramebuffers(1, &framebuffer); glGenTextures(1, &texture); glGenVertexArrays(1, &vertex_array); glGenBuffers(1, &uniforms);
++    glBindTexture(GL_TEXTURE_2D, texture);
++    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 4, 4);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
++    const std::vector<unsigned char> zeros(65536);
++    glBindBuffer(GL_UNIFORM_BUFFER, uniforms);
++    glBufferData(GL_UNIFORM_BUFFER, static_cast<GLsizeiptr>(zeros.size()), zeros.data(), GL_STATIC_DRAW);
++    warm_ = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++    for (std::size_t at = 0; at < todo_.size() && !stop_; ++at) {
++        if (progress) progress(at, todo_.size());
++        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++        glViewport(0, 0, 4, 4);
++        glBindVertexArray(vertex_array);
++        glBindBufferBase(GL_UNIFORM_BUFFER, 0, uniforms);
++        build_entry(todo_[at]);
++        glUseProgram(0);
++        glBindVertexArray(0);
++        glBindBufferBase(GL_UNIFORM_BUFFER, 0, 0);
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
++        ++finished_;
++    }
++    warm_ = false;
++    glBindBuffer(GL_UNIFORM_BUFFER, 0);
++    glDeleteFramebuffers(1, &framebuffer); glDeleteTextures(1, &texture); glDeleteVertexArrays(1, &vertex_array); glDeleteBuffers(1, &uniforms);
++    while (glGetError() != GL_NO_ERROR) {}
++    if (progress) progress(todo_.size(), todo_.size());
++    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count();
++    std::printf("Shader prebuild on the renderer's context: %zu listed, %zu built, %zu unusable, %zu failed, %.0f s\n", listed_.load(),
++                built_ + internal_built_, rejected_.load(), failed_.load(), seconds);
++    std::fflush(stdout);
++}
++
+ void GlesProgramBuilder::work(unsigned index) {
++    thread_started(ThreadRole::shader_builder);
+     auto& c = *contexts_[index];
+     const bool current = c.make_current(c.display, c.surface, c.surface, c.context);
+     if (index == 0) {
+@@ -287,20 +407,7 @@ void GlesProgramBuilder::work(unsigned index) {
+         if (serve_request()) continue;
+         const auto at = next_++;
+         if (at >= todo_.size()) break;
+-        if (todo_[at].internal) {
+-            if (const auto p = internal_.sources(todo_[at].words)) build(*internal_.cache, p->vertex, p->fragment, internal_built_);
+-        } else try {
+-            State state;
+-            VertexLayout layout;
+-            std::uint8_t latched = 0;
+-            DirectProgramResult planned;
+-            if (direct_program_state(todo_[at].words, state, layout, &latched) &&
+-                (planned = plan_direct_program(state, layout, fetch_, DirectShading::fast, todo_[at].batched,
+-                                               todo_[at].batched ? 0 : latched, todo_[at].instanced, todo_[at].options)))
+-                build(cache_, planned.program->vertex, planned.program->fragment, built_);
+-        } catch (const std::exception&) {
+-            ++failed_;
+-        }
++        build_entry(todo_[at]);
+         if (++finished_ == todo_.size() && !lists_.empty()) {
+             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count();
+             std::printf("Shader prebuild: %zu listed, %zu built, %zu unusable, %zu failed, %.0f s\n", listed_.load(), built_ + internal_built_,
+diff --git a/third_party/starlet/src/gx/gles/program_cache.cpp b/third_party/starlet/src/gx/gles/program_cache.cpp
+index b290b97..52dbaa8 100644
+--- a/third_party/starlet/src/gx/gles/program_cache.cpp
++++ b/third_party/starlet/src/gx/gles/program_cache.cpp
+@@ -5,6 +5,7 @@
+ #include <cerrno>
+ #include <chrono>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <dirent.h>
+ #include <stdexcept>
+@@ -98,10 +99,15 @@ bool entry_name(const char* name, bool& temporary) {
+ }
+ } // namespace
+ 
+-GlesProgramCache::GlesProgramCache(std::string directory) : directory_(std::move(directory)) {
++GlesProgramCache::GlesProgramCache(std::string directory, bool memory) : directory_(std::move(directory)) {
+     if (directory_.empty()) return;
+     GLint formats = 0;
+     glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
++    const char* forced = std::getenv("STARLET_PROGRAMS_IN_MEMORY");
++    if ((memory && formats <= 0) || (forced && *forced == '1')) {
++        memory_ = enabled_ = true;
++        return;
++    }
+     if (formats <= 0) return;
+     identity_ = gl_string(GL_VENDOR) + '\n' + gl_string(GL_RENDERER) + '\n' + gl_string(GL_VERSION) + '\n' +
+                 gl_string(GL_SHADING_LANGUAGE_VERSION);
+@@ -129,17 +135,42 @@ GlesProgramCache::GlesProgramCache(std::string directory) : directory_(std::move
+     enabled_ = true;
+ }
+ 
+-std::string GlesProgramCache::path(const std::string& vertex, const std::string& fragment) const {
++std::uint64_t GlesProgramCache::key(const std::string& vertex, const std::string& fragment) const {
+     auto h = fnv(fnv_basis, identity_.data(), identity_.size() + 1);
+     h = fnv(h, vertex.data(), vertex.size() + 1);
+-    h = fnv(h, fragment.data(), fragment.size());
++    return fnv(h, fragment.data(), fragment.size());
++}
++
++std::string GlesProgramCache::path(const std::string& vertex, const std::string& fragment) const {
+     char name[24];
+-    std::snprintf(name, sizeof name, "/%016llx.bin", static_cast<unsigned long long>(h));
++    std::snprintf(name, sizeof name, "/%016llx.bin", static_cast<unsigned long long>(key(vertex, fragment)));
+     return directory_ + name;
+ }
+ 
++void GlesProgramCache::keep(unsigned program, const std::string& vertex, const std::string& fragment) {
++    if (!memory_) return;
++    // The renderer's context sees the link once this context has finished it.
++    glFinish();
++    std::lock_guard<std::mutex> lock(kept_mutex_);
++    if (!kept_.emplace(key(vertex, fragment), program).second) glDeleteProgram(program);
++    else ++stored_;
++}
++
+ unsigned GlesProgramCache::load(const std::string& vertex, const std::string& fragment) {
+     if (!enabled_) return 0;
++    if (memory_) {
++        std::lock_guard<std::mutex> lock(kept_mutex_);
++        const auto found = kept_.find(key(vertex, fragment));
++        if (found == kept_.end()) {
++            ++misses_;
++            return 0;
++        }
++        const unsigned program = found->second;
++        kept_.erase(found);
++        ++hits_;
++        ++work.loaded;
++        return program;
++    }
+     const auto file = path(vertex, fragment);
+     std::vector<unsigned char> data;
+     if (!read_file(file, data)) {
+@@ -183,11 +214,12 @@ unsigned GlesProgramCache::load(const std::string& vertex, const std::string& fr
+ }
+ 
+ void GlesProgramCache::prepare(unsigned program) const {
+-    if (enabled_) glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
++    if (enabled_ && !memory_) glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+ }
+ 
+ void GlesProgramCache::store(unsigned program, const std::string& vertex, const std::string& fragment) {
+-    if (!enabled_) return;
++    // In memory only what a builder keeps is cached: the renderer's own links are its to keep.
++    if (!enabled_ || memory_) return;
+     pending_error("program cache store");
+     GLint size = 0;
+     glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &size);
+@@ -213,6 +245,10 @@ void GlesProgramCache::store(unsigned program, const std::string& vertex, const
+ }
+ 
+ bool GlesProgramCache::contains(const std::string& vertex, const std::string& fragment) const {
++    if (memory_) {
++        std::lock_guard<std::mutex> lock(kept_mutex_);
++        return kept_.count(key(vertex, fragment)) != 0;
++    }
+     struct stat s{};
+     return enabled_ && !::stat(path(vertex, fragment).c_str(), &s);
+ }
+diff --git a/third_party/starlet/src/gx/gles/renderer.cpp b/third_party/starlet/src/gx/gles/renderer.cpp
+index 2f32ca6..d294ecb 100644
+--- a/third_party/starlet/src/gx/gles/renderer.cpp
++++ b/third_party/starlet/src/gx/gles/renderer.cpp
+@@ -1,6 +1,7 @@
+ #include "starlet/gx/gles/renderer.hpp"
+ #include "starlet/gx/efb_format.hpp"
+ #include "starlet/gx/sync_stats.hpp"
++#include "starlet/thread_role.hpp"
+ #include "trace/recorder.hpp"
+ 
+ #include <GLES3/gl31.h>
+@@ -964,6 +965,11 @@ void main(){
+         bool running = false, stopping = false;
+         // Set by a thread waiting for a snapshot readback: the idle GL thread polls (and flushes) now.
+         bool poll_now = false;
++        // A wakeup is a system call on some hosts (Horizon) even with no thread waiting, and a
++        // frame runs hundreds of tasks: idle marks the GL thread waiting for work, done_waiters
++        // counts the threads waiting on done. Both change under the mutex.
++        bool idle = false;
++        unsigned done_waiters = 0;
+         std::exception_ptr failure;
+         std::function<void()> unbind;
+         // Set when GL work runs on a thread the host owns instead of this renderer's own.
+@@ -981,7 +987,9 @@ void main(){
+         // Bounded lag: the recording thread runs at most a few segments ahead.
+         {
+             sync_stats::Wait blocked("gl-queue-full");
++            ++q.done_waiters;
+             q.done.wait(lock, [&] { return (q.post ? q.submitted - q.completed : q.queue.size()) < limits.queued_tasks || q.failure; });
++            --q.done_waiters;
+         }
+         if (q.failure) std::rethrow_exception(q.failure);
+         if (sync_stats::enabled()) {
+@@ -997,11 +1005,13 @@ void main(){
+             lock.lock();
+         } else {
+             q.queue.push_back(std::move(op));
+-            q.ready.notify_one();
++            if (q.idle) q.ready.notify_one();
+             if (!wait) return;
+         }
+         sync_stats::Wait blocked(sync_stats::context("gl-sync-other"));
++        ++q.done_waiters;
+         q.done.wait(lock, [&] { return q.completed >= target || q.failure; });
++        --q.done_waiters;
+         if (q.failure) std::rethrow_exception(q.failure);
+     }
+     // A GL thread task that takes this long is a visible freeze: the log says what it waited for.
+@@ -1059,11 +1069,13 @@ void main(){
+             failed = true;
+         }
+         op = nullptr;
++        bool wake;
+         {
+             std::lock_guard<std::mutex> lock(q.mutex);
+             ++q.completed;
++            wake = q.done_waiters != 0;
+         }
+-        q.done.notify_all();
++        if (wake) q.done.notify_all();
+     }
+     // Idle GL thread: publishes arrived snapshot and depth readbacks, latching a failure as run_task
+     // does. Queued commands are flushed first: with no more work coming, the driver may hold them.
+@@ -1083,8 +1095,12 @@ void main(){
+             failed = true;
+         }
+         // Readers check snapshot_ready under the mutex: taking it orders the publication before their wait.
+-        { std::lock_guard<std::mutex> lock(q.mutex); }
+-        q.done.notify_all();
++        bool wake;
++        {
++            std::lock_guard<std::mutex> lock(q.mutex);
++            wake = q.done_waiters != 0;
++        }
++        if (wake) q.done.notify_all();
+     }
+     void run_submission() {
+         auto& q = submission;
+@@ -1097,7 +1113,9 @@ void main(){
+                     // to publish it once its fence signals, without waiting for later GL work.
+                     {
+                         sync_stats::Wait idle("gl-idle-readback-pending");
++                        q.idle = true;
+                         q.ready.wait_for(lock, std::chrono::milliseconds(1), [&] { return q.stopping || !q.queue.empty() || q.poll_now; });
++                        q.idle = false;
+                     }
+                     if (q.queue.empty() && !q.stopping) {
+                         q.poll_now = false;
+@@ -1107,7 +1125,9 @@ void main(){
+                     }
+                 } else {
+                     sync_stats::Wait idle("gl-idle-no-work");
++                    q.idle = true;
+                     q.ready.wait(lock, [&] { return q.stopping || !q.queue.empty(); });
++                    q.idle = false;
+                 }
+                 if (q.queue.empty()) break;
+                 op = std::move(q.queue.front());
+@@ -3055,8 +3075,10 @@ void GlesRenderer::Impl::wait_write_back(std::uint64_t sequence) {
+     bool arrived;
+     {
+         sync_stats::Wait blocked(sync_stats::context("gl-sync-other"));
++        ++q.done_waiters;
+         arrived = q.done.wait_for(lock, std::chrono::seconds(2), [&] {
+             return read_write_backs.load(std::memory_order_acquire) >= sequence || q.failure; });
++        --q.done_waiters;
+     }
+     if (q.failure) std::rethrow_exception(q.failure);
+     if (!arrived) throw std::runtime_error("texture-copy write-back did not arrive within two seconds");
+@@ -3336,7 +3358,9 @@ void GlesRenderer::Impl::wait_readback(int index) {
+     bool arrived;
+     {
+         sync_stats::Wait blocked(sync_stats::context("gl-sync-other"));
++        ++q.done_waiters;
+         arrived = q.done.wait_for(lock, std::chrono::seconds(2), [&] { return snapshot_ready(index) || q.failure; });
++        --q.done_waiters;
+     }
+     if (q.failure) std::rethrow_exception(q.failure);
+     if (!arrived) throw std::runtime_error("EFB snapshot readback did not arrive within two seconds");
+@@ -3395,6 +3419,7 @@ void GlesRenderer::start_submission(std::function<void()> release, std::function
+     std::promise<std::thread::id> started;
+     auto id = started.get_future();
+     q.thread = std::thread([&g, bind = std::move(bind), &started] {
++        thread_started(ThreadRole::gl);
+         bind();
+         started.set_value(std::this_thread::get_id());
+         g.run_submission();
+@@ -3469,7 +3494,9 @@ void GlesRenderer::stop_submission() {
+     if (g.direct) g.direct->flush();
+     if (q.post) {
+         std::unique_lock<std::mutex> lock(q.mutex);
++        ++q.done_waiters;
+         q.done.wait(lock, [&] { return q.completed >= q.submitted; });
++        --q.done_waiters;
+         q.post = nullptr; q.running = false; q.id = {};
+         return;
+     }
+@@ -3703,6 +3730,11 @@ GlesProgramBuilderStats GlesRenderer::program_builder() {
+ void GlesRenderer::build_programs_in_background() {
+     if (impl_->direct) impl_->direct->build_programs_in_background();
+ }
++void GlesRenderer::prebuild_programs(const std::function<void(std::size_t, std::size_t)>& progress) {
++    auto& g = *impl_; g.check_owner();
++    g.ensure_direct();
++    g.direct->prebuild_programs(progress);
++}
+ 
+ bool GlesRenderer::failed() const { return impl_->failed; }
+ GlesStats GlesRenderer::stats() const {
+diff --git a/third_party/starlet/src/gx/indirect.cpp b/third_party/starlet/src/gx/indirect.cpp
+index c61dc75..0ddd378 100644
+--- a/third_party/starlet/src/gx/indirect.cpp
++++ b/third_party/starlet/src/gx/indirect.cpp
+@@ -1,5 +1,7 @@
+ #include "starlet/gx/indirect.hpp"
+ 
++#include <cstdio>
++#include <cstdlib>
+ #include <stdexcept>
+ #include <string>
+ 
+@@ -14,8 +16,8 @@ std::int32_t floor_div(std::int32_t value, unsigned shift) {
+ }
+ }
+ IndirectCapture capture_indirect(const State& state, const TevPipeline& tev) {
+-    auto fail = [](const char* message) {
+-        return IndirectCapture{{TevError::unsupported_state, message}, {}};
++    auto fail = [](std::string message) {
++        return IndirectCapture{{TevError::unsupported_state, std::move(message)}, {}};
+     };
+     const auto count = (state.bp(0) >> 16) & 7;
+     if (count > 4 || !tev.stage_count || tev.stage_count > 16)
+@@ -28,16 +30,23 @@ IndirectCapture capture_indirect(const State& state, const TevPipeline& tev) {
+         if (!(word & ~0x7fu)) continue;
+         const unsigned lookup = word & 3, wrap_s = (word >> 13) & 7, wrap_t = (word >> 16) & 7;
+         unsigned matrix = (word >> 9) & 15;
+-        if ((word & ~0xffe7fu) || matrix > 3 || wrap_s == 7 || wrap_t == 7)
+-            return fail("indirect mapping requires static matrices without feedback or bump alpha");
++        const unsigned add_prev = (word >> 20) & 1;
++        if ((word & ~0x1ffe7fu) || matrix > 3 || wrap_s == 7 || wrap_t == 7)
++            return fail("indirect mapping requires static matrices without feedback or bump alpha (stage " +
++                        std::to_string(i) + ", word " + std::to_string(word) + ")");
+         // A lookup beyond the enabled indirect stages is undefined on the console; it
+         // adds no offset here, while the wrap modes still apply.
+         if (lookup >= count) matrix = 0;
+-        if (!tev_stage_samples(tev, i) || (!matrix && !wrap_s && !wrap_t)) continue;
++        // The coordinate pipeline runs whether or not the stage's TEV inputs use its texture, so a
++        // stage that samples nothing still computes the coordinate a later add_prev stage adds
++        // (GAZE69's EA video: stages 0 and 3 hold the coarse offset and feed no colour).
++        bool feeds_later = false;
++        for (unsigned j = i + 1; j < tev.stage_count; ++j) feeds_later |= (state.bp(0x10 + j) >> 20) & 1;
++        if (!(tev_stage_samples(tev, i) || feeds_later) || (!matrix && !wrap_s && !wrap_t && !add_prev)) continue;
+         result->stages[i] = {static_cast<std::uint8_t>(matrix ? lookup : 0), static_cast<std::uint8_t>(matrix),
+                              static_cast<std::uint8_t>(matrix ? (word >> 4) & 7 : 0), static_cast<std::uint8_t>(wrap_s),
+                              static_cast<std::uint8_t>(wrap_t), static_cast<std::uint8_t>(matrix ? (word >> 2) & 3 : 0),
+-                             static_cast<std::uint8_t>((word >> 19) & 1)};
++                             static_cast<std::uint8_t>((word >> 19) & 1), static_cast<std::uint8_t>(add_prev)};
+         if (matrix) result->lookup_mask |= 1u << lookup;
+     }
+     for (unsigned i = 0; i < count; ++i) {
+@@ -58,6 +67,22 @@ IndirectCapture capture_indirect(const State& state, const TevPipeline& tev) {
+         }
+         for (auto& row : result->matrices[m].rows) row[3] = static_cast<int>(exponent) - 17;
+     }
++    // Development (STARLET_INDIRECT_LOG): the first few add_prev setups with their registers.
++    static const bool log_setups = std::getenv("STARLET_INDIRECT_LOG") != nullptr;
++    static int logged = 0;
++    bool adds = false;
++    for (const auto& st : result->stages) adds |= st.add_prev != 0;
++    if (log_setups && adds && logged < 3) {
++        ++logged;
++        std::fprintf(stderr, "indirect: stages %u, ind count %u, bp27 %06x bp25 %06x bp26 %06x\n", unsigned(tev.stage_count), count,
++                     state.bp(0x27), state.bp(0x25), state.bp(0x26));
++        for (unsigned i = 0; i < tev.stage_count; ++i)
++            std::fprintf(stderr, "  stage %u: ind %06x order %06x\n", i, state.bp(0x10 + i), state.bp(0x28 + i / 2));
++        for (unsigned m = 0; m < 9; ++m) std::fprintf(stderr, "  mtx word %u: %06x\n", m, state.bp(6 + m));
++        for (unsigned c = 0; c < 8; ++c)
++            std::fprintf(stderr, "  ssize %u: %06x %06x\n", c, state.bp(0x30 + c * 2), state.bp(0x31 + c * 2));
++        for (unsigned t = 0; t < 4; ++t) std::fprintf(stderr, "  image0 map %u: %06x\n", t, state.bp(0x88 + t));
++    }
+     return {{}, std::move(result)};
+ }
+ 
+diff --git a/third_party/starlet/src/gx/state.cpp b/third_party/starlet/src/gx/state.cpp
+index 0081ecb..a743abc 100644
+--- a/third_party/starlet/src/gx/state.cpp
++++ b/third_party/starlet/src/gx/state.cpp
+@@ -69,13 +69,14 @@ std::uint32_t bits(std::uint32_t word, unsigned shift, unsigned count) {
+     return (word >> shift) & ((1u << count) - 1u);
+ }
+ 
+-bool attribute_size(Attribute& attribute, bool color, bool normal, std::string& error) {
++bool attribute_size(Attribute& attribute, bool color, bool /*normal*/, std::string& error, const char* name = "") {
+     if (attribute.mode == AttributeMode::none) {
+         return true;
+     }
+-    if ((color && attribute.format > 5) || (!color && attribute.format > 4) ||
+-        (normal && attribute.format != 1 && attribute.format != 3 && attribute.format != 4)) {
+-        error = "unsupported vertex component format";
++    // Normals in U8 or U16, outside the manual's S8/S16/F32, are read unsigned with one more
++    // fraction bit (Dolphin's normal loader; hardware unverified). GAZE69 sets U8.
++    if ((color && attribute.format > 5) || (!color && attribute.format > 4)) {
++        error = std::string("unsupported vertex component format ") + std::to_string(attribute.format) + " for " + name;
+         return false;
+     }
+     if (attribute.mode == AttributeMode::index8 || attribute.mode == AttributeMode::index16) {
+@@ -230,11 +231,31 @@ std::uint32_t State::tev_register(bool konst, std::uint8_t half) const {
+     return tev_registers_[konst ? 1 : 0][half];
+ }
+ 
++namespace {
++float projection_widening = 1.0f;
++} // namespace
++void set_projection_widening(float factor) { projection_widening = factor; }
++
+ std::uint32_t State::xf(std::uint16_t address) const {
+     if (address >= xf_.size()) {
+         throw std::out_of_range("GX XF address");
+     }
+-    return xf_[address];
++    const std::uint32_t word = xf_[address];
++    // 0x1020/0x1021: x scale and z-to-x term of a perspective projection (0x1026 = 0);
++    // 0x101a: the viewport's half width.
++    if ((address == 0x1020 || address == 0x1021) && projection_widening != 1.0f && xf_[0x1026] == 0) {
++        float half_width, value;
++        std::memcpy(&half_width, &xf_[0x101a], 4);
++        if (half_width < 0) half_width = -half_width;
++        if (half_width * 2.0f >= 0.9f * float(EfbLayout::width)) {
++            std::memcpy(&value, &word, 4);
++            value *= projection_widening;
++            std::uint32_t widened;
++            std::memcpy(&widened, &value, 4);
++            return widened;
++        }
++    }
++    return word;
+ }
+ 
+ std::uint8_t State::matrix_index(std::uint8_t attribute) const {
+@@ -276,9 +297,10 @@ bool State::vertex_layout(std::uint8_t vat, VertexLayout& layout, std::string& e
+     layout.normal = {mode(bits(low, 11, 2)), static_cast<std::uint8_t>(bits(a, 9, 1) ? 9 : 3),
+                      static_cast<std::uint8_t>(bits(a, 10, 3)), 0,
+                      static_cast<std::uint8_t>(bits(a, 9, 1) && bits(a, 31, 1) ? 3 : 1), 0};
+-    layout.normal.fraction_bits = layout.normal.format == 1 ? 6 : (layout.normal.format == 3 ? 14 : 0);
++    constexpr std::uint8_t normal_fractions[] = {7, 6, 15, 14, 0, 0, 0, 0};
++    layout.normal.fraction_bits = normal_fractions[layout.normal.format & 7];
+     layout.byte_dequant = bits(a, 30, 1) != 0;
+-    if (!attribute_size(layout.position, false, false, error) || !attribute_size(layout.normal, false, true, error)) {
++    if (!attribute_size(layout.position, false, false, error, "position") || !attribute_size(layout.normal, false, true, error, "normal")) {
+         return false;
+     }
+     layout.stride += layout.position.fifo_bytes + layout.normal.fifo_bytes;
+@@ -286,7 +308,7 @@ bool State::vertex_layout(std::uint8_t vat, VertexLayout& layout, std::string& e
+         auto& color = layout.colors[i];
+         color = {mode(bits(low, 13 + i * 2, 2)), static_cast<std::uint8_t>(3 + bits(a, 13 + i * 4, 1)),
+                  static_cast<std::uint8_t>(bits(a, 14 + i * 4, 3)), 0, 1, 0};
+-        if (!attribute_size(color, true, false, error)) {
++        if (!attribute_size(color, true, false, error, "color")) {
+             return false;
+         }
+         layout.stride += color.fifo_bytes;
+@@ -298,7 +320,7 @@ bool State::vertex_layout(std::uint8_t vat, VertexLayout& layout, std::string& e
+         const auto descriptor = descriptors[i];
+         tex = {mode(bits(high, i * 2, 2)), static_cast<std::uint8_t>(1 + bits(descriptor, 0, 1)),
+                static_cast<std::uint8_t>(bits(descriptor, 1, 3)), static_cast<std::uint8_t>(bits(descriptor, 4, 5)), 1, 0};
+-        if (!attribute_size(tex, false, false, error)) {
++        if (!attribute_size(tex, false, false, error, "texcoord")) {
+             return false;
+         }
+         layout.stride += tex.fifo_bytes;
+diff --git a/third_party/starlet/src/gx/sync_stats.cpp b/third_party/starlet/src/gx/sync_stats.cpp
+index 2585d17..ca858ac 100644
+--- a/third_party/starlet/src/gx/sync_stats.cpp
++++ b/third_party/starlet/src/gx/sync_stats.cpp
+@@ -27,14 +27,22 @@ struct State {
+ State& st() { static State s; return s; }
+ thread_local const char* current_context = nullptr;
+ 
++// One write for the whole report: where stderr is an unbuffered file, each line would be a
++// write of its own, made with the mutex held, and the threads noting waits would wait for them.
+ void report(State& s, long long now) {
+-    std::fprintf(stderr, "syncstats: window %.1f s", double(now - s.last) / 1e9);
+-    for (const auto& c : s.counters) std::fprintf(stderr, ", %s %llu", c.first.c_str(), c.second);
+-    std::fprintf(stderr, "\n");
+-    for (const auto& t : s.states) std::fprintf(stderr, "syncstats: state %s\n", t.second.c_str());
+-    for (const auto& e : s.entries)
+-        std::fprintf(stderr, "syncstats: %-34s %-14s n=%llu total_ms=%.1f max_ms=%.1f\n", e.first.first.c_str(), e.first.second.c_str(),
+-                     e.second.count, e.second.ms, e.second.max_ms);
++    std::string text;
++    char line[256];
++    std::snprintf(line, sizeof line, "syncstats: window %.1f s", double(now - s.last) / 1e9);
++    text += line;
++    for (const auto& c : s.counters) text += ", " + c.first + " " + std::to_string(c.second);
++    text += "\n";
++    for (const auto& t : s.states) text += "syncstats: state " + t.second + "\n";
++    for (const auto& e : s.entries) {
++        std::snprintf(line, sizeof line, "syncstats: %-34s %-14s n=%llu total_ms=%.1f max_ms=%.1f\n", e.first.first.c_str(),
++                      e.first.second.c_str(), e.second.count, e.second.ms, e.second.max_ms);
++        text += line;
++    }
++    std::fwrite(text.data(), 1, text.size(), stderr);
+     std::fflush(stderr);
+     s.entries.clear();
+     s.counters.clear();
+diff --git a/third_party/starlet/src/gx/vertex.cpp b/third_party/starlet/src/gx/vertex.cpp
+index 60d368a..c91bb18 100644
+--- a/third_party/starlet/src/gx/vertex.cpp
++++ b/third_party/starlet/src/gx/vertex.cpp
+@@ -367,11 +367,9 @@ VertexResult capture_vertices(const State& state, const Draw& draw, MemoryReader
+     if ((draw.vertices.size && !draw.vertices.data) || draw.vertices.size != layout.stride * draw.vertex_count) {
+         return failure(VertexError::invalid_input, "GX draw byte count does not match its vertex layout");
+     }
+-    for (const auto& a : layout.colors) {
+-        if (a.mode != AttributeMode::none && ((a.format < 3) != (a.components == 3))) {
+-            return failure(VertexError::unsupported_layout, "GX color format and component count disagree");
+-        }
+-    }
++    // A colour's component count is not checked against its format: the format alone sets the
++    // bytes and whether alpha is read (Dolphin's colour loader). A GAZE69 draw sets a count that
++    // disagrees with its format.
+     Topology topology;
+     std::size_t index_count = 0;
+     if (draw.primitive != 0x80 && draw.primitive != 0x90 && draw.primitive != 0x98 &&
+diff --git a/third_party/starlet/src/gx/vertex_stream.cpp b/third_party/starlet/src/gx/vertex_stream.cpp
+index 88efc21..0f7d2cd 100644
+--- a/third_party/starlet/src/gx/vertex_stream.cpp
++++ b/third_party/starlet/src/gx/vertex_stream.cpp
+@@ -410,9 +410,7 @@ StreamResult convert_records(const State& state, const Draw& draw, MemoryReader&
+     if (stream_format(layout) != format) return fail(VertexError::invalid_layout, "stream format does not match draw layout");
+     if ((draw.vertices.size && !draw.vertices.data) || draw.vertices.size != layout.stride * count)
+         return fail(VertexError::invalid_input, "GX draw byte count does not match its vertex layout");
+-    for (const auto& a : layout.colors)
+-        if (a.mode != AttributeMode::none && ((a.format < 3) != (a.components == 3)))
+-            return fail(VertexError::unsupported_layout, "GX color format and component count disagree");
++    // The colour format alone sets the bytes and alpha (see vertex.cpp).
+ 
+     Input inputs[12];
+     unsigned input_count = 0;
+diff --git a/third_party/starlet/src/host/audio_output.cpp b/third_party/starlet/src/host/audio_output.cpp
+index 1ea0f39..b60195d 100644
+--- a/third_party/starlet/src/host/audio_output.cpp
++++ b/third_party/starlet/src/host/audio_output.cpp
+@@ -1,6 +1,7 @@
+ #include "starlet/host/audio_output.hpp"
+ 
+ #include "audio_ring.hpp"
++#include "starlet/thread_role.hpp"
+ 
+ #include <SDL.h>
+ 
+@@ -126,6 +127,9 @@ struct AudioOutput::Impl {
+     }
+ 
+     void consume(std::int16_t* out, std::size_t count) noexcept {
++        // The device's thread is SDL's: it reports its role on its first callback.
++        static thread_local bool placed = false;
++        if (!placed) { placed = true; thread_started(ThreadRole::audio); }
+         if (probing.load(std::memory_order_relaxed)) probe_begin(count);
+         fill(out, count);
+         if (probing.load(std::memory_order_relaxed) && !probe.ring.write(out, count))
+diff --git a/third_party/starlet/src/host/pad.cpp b/third_party/starlet/src/host/pad.cpp
+index 5799cf7..a2a890a 100644
+--- a/third_party/starlet/src/host/pad.cpp
++++ b/third_party/starlet/src/host/pad.cpp
+@@ -96,8 +96,8 @@ GameCubePad to_gamecube(const Gamepad& pad, const GameCubeMapping& mapping) {
+     const Stick c = read_stick(pad.right_x, pad.right_y, mapping.c_stick);
+     out.stick_x = stick_value(main.x, mapping.main_stick.range);
+     out.stick_y = stick_value(main.y, mapping.main_stick.range);
+-    out.substick_x = stick_value(c.x, mapping.c_stick.range);
+-    out.substick_y = stick_value(c.y, mapping.c_stick.range);
++    out.substick_x = stick_value(mapping.c_stick_flip_x ? -c.x : c.x, mapping.c_stick.range);
++    out.substick_y = stick_value(mapping.c_stick_flip_y ? -c.y : c.y, mapping.c_stick.range);
+     return out;
+ }
+ 
+diff --git a/third_party/starlet/src/host/quit.cpp b/third_party/starlet/src/host/quit.cpp
+index a01e508..4bad6b0 100644
+--- a/third_party/starlet/src/host/quit.cpp
++++ b/third_party/starlet/src/host/quit.cpp
+@@ -14,7 +14,9 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cerrno>
++#include <chrono>
+ #include <climits>
++#include <condition_variable>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <mutex>
+@@ -37,6 +39,12 @@ std::atomic<bool> exiting{false};
+ thread_local bool exiting_here = false;
+ std::atomic<bool> watching{false};
+ 
++#ifdef __SWITCH__
++// Horizon has no pipes: waiters sleep on a condition variable that a request notifies.
++std::mutex wake_mutex;
++std::condition_variable wake_signal;
++int wake_read_fd() { return -1; }
++#else
+ // A byte in the pipe stays there, so every poll on it returns once the quit is requested.
+ int wake_read_fd() {
+     static const int read_end = [] {
+@@ -51,10 +59,15 @@ int wake_read_fd() {
+     }();
+     return read_end;
+ }
++#endif
+ 
+ void request(int who) noexcept {
+     int none = 0;
+     if (!requester.compare_exchange_strong(none, who)) return;
++#ifdef __SWITCH__
++    { std::lock_guard<std::mutex> lock(wake_mutex); }
++    wake_signal.notify_all();
++#endif
+     const int fd = wake_fd.load(std::memory_order_acquire);
+     if (fd >= 0) {
+         const ssize_t written = write(fd, "q", 1);
+@@ -77,13 +90,23 @@ void name_thread(const char* name) {
+ }
+ 
+ void wait_on_pipe(int timeout_ms) {
++#ifdef __SWITCH__
++    std::unique_lock<std::mutex> lock(wake_mutex);
++    const auto requested = [] { return requester.load(std::memory_order_acquire) != 0; };
++    if (timeout_ms < 0) wake_signal.wait(lock, requested);
++    else wake_signal.wait_for(lock, std::chrono::milliseconds(timeout_ms), requested);
++#else
+     pollfd wake{wake_read_fd(), POLLIN, 0};
+     poll(&wake, 1, timeout_ms);
++#endif
+ }
+ 
+ }
+ 
+ void install_quit_signals() {
++#ifdef __SWITCH__
++    return;   // no POSIX signals: SDL's quit event (HOME menu close) requests the quit
++#endif
+     wake_read_fd();
+     struct sigaction action {};
+     action.sa_handler = handle_signal;
+@@ -133,7 +156,7 @@ void exit_now(int status) {
+     if (exiting.exchange(true)) {
+         // A flush that exits again ends the process; any other thread waits for the first.
+         if (exiting_here) std::_Exit(status);
+-        for (;;) pause();
++        for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+     }
+     exiting_here = true;
+     std::vector<std::function<void()>> run;
+diff --git a/third_party/starlet/tests/gx/draw_tests.cpp b/third_party/starlet/tests/gx/draw_tests.cpp
+index c1dd489..09305bb 100644
+--- a/third_party/starlet/tests/gx/draw_tests.cpp
++++ b/third_party/starlet/tests/gx/draw_tests.cpp
+@@ -216,9 +216,14 @@ void inactive_indirect_inputs() {
+         check(pipeline(planned).key==pipeline(reference).key && planned.pipeline.fragment==reference.pipeline.fragment &&
+             planned.pipeline.vertex==reference.pipeline.vertex,"inactive format, lookup and bias preserve direct shader identity");
+     }
+-    for(unsigned effect:{128u,256u,1u<<20}) {
++    for(unsigned effect:{128u,256u}) {
+         f.bp(0x10,0x70|effect);
+-        check(!f.capture(),"matrix-off does not bypass active unsupported feedback or bump alpha");
++        check(!f.capture(),"matrix-off does not bypass active unsupported bump alpha");
++    }
++    f.bp(0x10,0x70|1u<<20);
++    {
++        const auto captured=f.capture();
++        check(static_cast<bool>(captured) && packet(captured).indirect->stages[0].add_prev==1,"fb_addprev is captured on a matrix-off stage");
+     }
+     f.bp(0x10,0x7c|1u<<19);
+     {
+@@ -272,9 +277,15 @@ void indirect_formats_and_lod() {
+     check(packet(plain).indirect->stages[0].format==1 && packet(plain).indirect->stages[0].lod_unmodified==0 &&
+           plain_gpu.fragment.find("textureGrad")==std::string::npos &&
+           plain_gpu.fragment.find("indirectSample0&ivec4(31)")!=std::string::npos,"5-bit offsets with derived LOD");
+-    for(unsigned effect:{128u,256u,1u<<20}) {
++    {
++        f.bp(0x10,0x0da208|1u<<20);
++        const auto feedback=f.capture();
++        check(static_cast<bool>(feedback) && pipeline(plan_gles_draw(packet(feedback))).fragment.find("gxPrevUV+")!=std::string::npos,
++              "feedback adds the previous stage's coordinate");
++    }
++    for(unsigned effect:{128u,256u}) {
+         f.bp(0x10,0x0da208|effect);
+-        check(!f.capture(),"bump alpha and feedback stay unsupported");
++        check(!f.capture(),"bump alpha stays unsupported");
+     }
+ }
+ 
+@@ -332,7 +343,7 @@ void indirect_lookup_and_offsets() {
+     f.bp(0x10,0x270);
+     f.bp(0,0x50012); check(!f.capture(),"more than four indirect lookups rejected");
+     f.bp(0,0x10012);
+-    for (const auto extra : {128u,256u,7u<<13,7u<<16,1u<<20}) {
++    for (const auto extra : {128u,256u,7u<<13,7u<<16}) {
+         f.bp(0x10,0x270|extra); check(!f.capture(),"unimplemented indirect effects fail explicitly");
+     }
+     // Wrapping keeps the regular coordinate modulo 256..16 texels, or drops it (GX_ITW_0).
+diff --git a/third_party/starlet/tests/gx/vertex_tests.cpp b/third_party/starlet/tests/gx/vertex_tests.cpp
+index 7657af5..8a715cb 100644
+--- a/third_party/starlet/tests/gx/vertex_tests.cpp
++++ b/third_party/starlet/tests/gx/vertex_tests.cpp
+@@ -464,7 +464,8 @@ void limits_and_failures() {
+     try { f.capture({0}); } catch (const std::runtime_error&) { threw=true; }
+     require(threw,"memory exceptions propagate without a published snapshot");
+     Fixture mismatch; mismatch.configure(0x2200,0,5u<<14);
+-    require(mismatch.capture({0,0,1,2,3,4}).error==VertexError::unsupported_layout,"inconsistent color count explicit rejection");
++    // The colour format alone sets the bytes: an RGB count on RGBA8 still reads four bytes.
++    require(static_cast<bool>(mismatch.capture({0,0,1,2,3,4})),"colour count that disagrees with its format decodes by the format");
+ }
+ 
+ void matrix_latches() {
