@@ -10,6 +10,10 @@ Como usar
 ---------
 1. Abra "GC Recomp NX". Na primeira vez o macOS pode pedir confirmação:
    clique com o botão direito no app e escolha "Abrir".
+   Se o app foi baixado da internet, o macOS pode recusá-lo ("não foi
+   possível verificar" ou "está danificado"): ele não tem a assinatura paga
+   da Apple. Mova o app para a pasta Aplicativos e rode uma vez, no Terminal:
+       xattr -dr com.apple.quarantine "/Applications/GC Recomp NX.app"
 2. Arraste para a janela a imagem do disco (.iso, .gcm ou .rvz) ou um .zip/.7z
    com ela dentro. O app descompacta sozinho.
 3. "Recompilar" traduz o código. Leva poucos segundos.

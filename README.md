@@ -1,8 +1,9 @@
 # gc-recomp-nx
 
 <p align="center">
-  <a href="#instalar-o-gc-recomp-nx"><img src="docs/img/instalar-gc-recomp-nx.svg" alt="Instalar o GC Recomp NX, o aplicativo de Mac" width="720"></a>
+  <a href="https://github.com/danillovsky/gc-recomp-nx/releases/latest/download/GC-Recomp-NX-mac-arm64.zip"><img src="docs/img/instalar-gc-recomp-nx.svg" alt="Instalar o GC Recomp NX: baixar o aplicativo de Mac" width="720"></a>
 </p>
+<p align="center">O botão baixa o aplicativo. Depois, siga os <a href="#instalar-o-gc-recomp-nx">três passos de instalação</a>.</p>
 
 Recompilação estática de jogos de GameCube (PowerPC) para ARM64, com saída para Nintendo Switch. As ferramentas rodam num Mac com Apple Silicon, onde o mesmo jogo traduzido também abre numa janela para teste.
 
@@ -12,9 +13,21 @@ O projeto é uma camada sobre o [gekko-recomp](https://github.com/Producdevity/g
 
 O GC Recomp NX é o aplicativo de Mac do projeto: você arrasta a imagem do disco (ou um `.zip`/`.7z` com ela) e ele traduz o código do jogo, monta a pasta do cartão do Switch, gera o NSP, envia tudo pelo USB e abre o jogo no Mac para teste.
 
-O app não é distribuído pronto, porque o repositório não publica binários: ele é montado no seu Mac, a partir do código. A montagem ainda tem passos manuais de preparo.
+**Requisitos:** Mac com Apple Silicon e macOS 13 ou mais novo (o passo de texturas ampliadas pede macOS 26).
 
-**Requisitos:** Mac com Apple Silicon e macOS 13 ou mais novo (o passo de texturas ampliadas pede macOS 26), Xcode com as ferramentas de linha de comando, Git, Python 3.11 ou posterior e acesso à rede no primeiro preparo.
+1. Baixe [GC-Recomp-NX-mac-arm64.zip](https://github.com/danillovsky/gc-recomp-nx/releases/latest/download/GC-Recomp-NX-mac-arm64.zip) (32 MB) e abra o arquivo: sai a pasta `GC Recomp NX`, com o app, o `LEIA-ME.txt` e o `LICENCAS.txt`.
+2. Arraste `GC Recomp NX.app` para a pasta Aplicativos.
+3. O app não tem a assinatura paga da Apple, então o macOS recusa a primeira abertura de uma cópia baixada. Libere-o uma vez, no Terminal, e abra:
+
+   ```sh
+   xattr -dr com.apple.quarantine "/Applications/GC Recomp NX.app"
+   ```
+
+O app baixado não leva disco, capa, chaves nem pacote de texturas: a imagem do disco e o `prod.keys` são os seus. Os programas dos ports vão sem a capa do jogo, e o NSP sai com uma capa desenhada pelo app, que você pode trocar por uma imagem sua. As versões publicadas ficam em [Releases](https://github.com/danillovsky/gc-recomp-nx/releases).
+
+### Montar o app a partir do código
+
+Quem preferir compilar faz o app no próprio Mac. A montagem ainda tem passos manuais de preparo e pede Xcode com as ferramentas de linha de comando, Git, Python 3.11 ou posterior e acesso à rede no primeiro preparo.
 
 1. Baixe o código e prepare o compilador e as ferramentas do Switch em `.tools/`:
 
@@ -37,7 +50,7 @@ O app não é distribuído pronto, porque o repositório não publica binários:
 
 4. Abra `build/recomp-app/GC Recomp NX.app`, ou arraste-o para a pasta Aplicativos. O guia de uso sai ao lado, em `LEIA-ME.txt` ([fonte](tools/recomp-app/LEIA-ME.txt)).
 
-Os runners próprios do Azkaban NX e do Chamber NX entram no app se tiverem sido compilados antes (seções "Execução local no Mac", "Pacote para o Switch 1" e "Segundo port" do guia); sem eles, o app abre esses jogos pelo runner genérico. O app não leva disco, capa, chaves nem pacote de texturas.
+Os runners próprios do Azkaban NX e do Chamber NX entram no app se tiverem sido compilados antes (seções "Execução local no Mac", "Pacote para o Switch 1" e "Segundo port" do guia); sem eles, o app abre esses jogos pelo runner genérico. `APP_PUBLIC=1 bash tools/recomp-app/build.sh` monta a cópia que é publicada: sem capa nos NROs, sem pastas da máquina dentro dos programas e com as licenças das peças que ela carrega.
 
 ## Estado
 
@@ -71,7 +84,7 @@ Nenhuma saída contém código ou dados do jogo. O NRO traduz o código PowerPC 
 - Para o NSP, o `prod.keys` do seu próprio console.
 - Um Switch com Atmosphère: o código traduzido usa a memória JIT da libnx.
 
-O repositório não inclui nem distribui discos, chaves, ferramentas de terceiros ou binários gerados.
+O repositório não inclui discos, chaves, capas, pacotes de texturas nem binários. O aplicativo publicado em Releases é o único binário distribuído: leva os programas deste projeto e as ferramentas livres de terceiros de que precisa, com as licenças listadas no `LICENCAS.txt` que o acompanha, e nada de jogo nenhum.
 
 ## Como usar
 

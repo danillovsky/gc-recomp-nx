@@ -1,5 +1,18 @@
 # Progresso
 
+## 22 de dezembro de 2026 · App pronto para baixar (Releases)
+
+- **Pedido.** "Publicar o app pronto", em resposta à pergunta sobre publicar o app já montado, sem as capas dos jogos. Até aqui o repositório não distribuía binário nenhum.
+- **O que o app montado carregava e não podia ir:** a capa do jogo no NRO de cada port (JPEG de 43.462 bytes no `azkaban-nx.nro` e de 42.414 no `chamber-nx.nro`) e a pasta pessoal de quem montou, em cadeias dentro de quatro arquivos (o caminho padrão da configuração em `azkaban-nx`, `chamber-nx` e `chamber-nx.nro`; três `__FILE__` na `libSDL2`). Nenhuma chave e nenhum dado de jogo além das capas.
+- **Cópia pública** (`APP_PUBLIC=1 bash tools/recomp-app/build.sh`, novo; [public.py](../tools/recomp-app/public.py)): NROs regravados sem a capa, as seis cadeias trocadas no mesmo tamanho, licenças em `Contents/Resources/licenses/`, `LICENCAS.txt` e `LEIA-ME.txt` ao lado do app, tudo em `GC-Recomp-NX-mac-arm64.zip` (31.862.885 bytes, SHA-256 `becc334b4ff0cec241fc7c04f7edda436d3e9ed36613b91e4b8a1581118de357`).
+- **Conferido no zip extraído numa pasta limpa:**
+  - 49 arquivos; busca por pasta pessoal, nome de usuário (também em UTF-16), nome da máquina, empresa e linhas de chave: nada. Nenhum disco, capa, pacote de texturas ou NSP na lista do zip. `codesign -v --deep`: válido.
+  - NROs: `azkaban-nx.nro` e `gc-nx.nro` com o programa idêntico byte a byte ao original e `tools/verify_switch.py` PASS; `chamber-nx.nro` difere do original em 119 bytes seguidos, a cadeia do caminho (agora `tools/ghse69.cfg`), e por isso não passa na comparação com o ELF. Os três com a seção de dados sem ícone e o título certo.
+  - No Mac, pelo app extraído: `--info` e `--play` de 30 s nos três discos (`GHSE69`, `GAZE69`, `GH4E69`), saída 0 e nenhum erro; `--package --keys` do `GAZE69`, pasta e NSP de 168.152 bytes com a capa desenhada pelo app.
+- **README.** O botão do topo passou a baixar o zip da versão mais recente; a seção de instalação começa pelos três passos do app baixado (baixar, mover para Aplicativos, tirar a quarentena) e mantém a montagem pelo código como alternativa. A frase sobre binários foi corrigida.
+- **Licenças.** Vão no app os textos que o ambiente de montagem tem: GPL-3.0 (este projeto, gekko-recomp, Starlet), hacBrewPack (GPL-2.0) com hactool e mbedtls, switch-tools, nx-hbloader e SDL2. Os da libnx, da ANGLE, do SwiftShader e das bibliotecas do devkitPro ligadas aos NROs não estão no pacote: o `LICENCAS.txt` cita cada um com o endereço de origem.
+- **Não verificado.** O download em outro Mac: a recusa do macOS a um app sem a assinatura da Apple e a liberação pelo `xattr` não foram exercitadas (aqui o app nunca passou pela quarentena). No console, o `chamber-nx.nro` com a cadeia trocada e os NROs sem capa. Durante a montagem o sistema encerrou o `ld.lld` uma vez com sinal 9, como antes com `nacptool` e `elf2nro`; a repetição passou.
+
 ## 22 de dezembro de 2026 · Publicação do app e botão de instalação
 
 - **Pedido.** "Sobe os arquivos novos do programa pro GitHub com um botão bem grande no começo indicando a instalação do programa."

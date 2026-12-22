@@ -1,0 +1,50 @@
+GC Recomp NX - o que este aplicativo carrega e sob qual licença
+================================================================
+
+O aplicativo é software livre, distribuído sob a GNU GPL v3. O código-fonte
+está em https://github.com/danillovsky/gc-recomp-nx : o projeto, os patches
+(tools/patches) e as revisões fixadas do gekko-recomp e do Starlet sobre as
+quais eles se aplicam (README, "Como é feito").
+
+Ele não leva nada de jogo nenhum: nem disco, nem capa, nem texturas, nem as
+chaves de console. A imagem do disco e as chaves são as suas.
+
+Peças de terceiros que vão dentro do aplicativo, já compiladas:
+
+  gekko-recomp e Starlet (Producdevity)      GPL-3.0
+      o tradutor e o runtime dos runners (Mac e Switch) e do gcnx-translate
+      https://github.com/Producdevity/gekko-recomp
+      https://github.com/Producdevity/starlet
+  hacBrewPack (The-4n)                       GPL-2.0, com hactool (ISC) e mbedtls
+      monta o NSP
+      https://github.com/The-4n/hacBrewPack
+  switch-tools (switchbrew)                  ISC
+      elf2nso, npdmtool e nacptool; o elf2nro gerou os NROs
+      https://github.com/switchbrew/switch-tools
+  nx-hbloader (switchbrew)                   ISC
+      o carregador que o NSP usa para abrir o NRO do cartão
+      https://github.com/switchbrew/nx-hbloader
+  libnx (switchbrew)                         ISC
+      ligada aos NROs e ao carregador
+      https://github.com/switchbrew/libnx
+  SDL2                                       zlib
+      no Mac (libSDL2) e ligada aos NROs
+      https://github.com/libsdl-org/SDL
+  ANGLE (Google)                             BSD de 3 cláusulas
+      libEGL e libGLESv2 do Mac
+      https://chromium.googlesource.com/angle/angle
+  SwiftShader (Google)                       Apache-2.0
+      libvk_swiftshader, o desenho pela CPU no Mac
+      https://swiftshader.googlesource.com/SwiftShader
+  Bibliotecas do devkitA64 e do devkitPro    cada uma sob a sua licença
+      newlib, libgcc/libstdc++ (GPL com exceção de runtime), mesa (MIT) e
+      outras, ligadas aos NROs
+      https://devkitpro.org
+
+Os textos de licença que acompanham essas peças no ambiente de montagem
+estão na pasta licenses, dentro do aplicativo
+(GC Recomp NX.app/Contents/Resources/licenses). Os da libnx, da ANGLE, do
+SwiftShader e das bibliotecas do devkitPro não estão nessa pasta: valem os
+dos endereços acima.
+
+Este projeto não é afiliado à Nintendo nem aos donos dos jogos.

@@ -232,6 +232,8 @@ bash tools/build_switch_port.sh generic
 bash tools/recomp-app/build.sh        # build/recomp-app/GC Recomp NX.app e o LEIA-ME.txt ao lado
 ```
 
+**Cópia para publicar.** `APP_PUBLIC=1 bash tools/recomp-app/build.sh` monta em `build/recomp-app-public/` o app que vai para Releases e o `GC-Recomp-NX-mac-arm64.zip` (o app, o `LEIA-ME.txt` e o `LICENCAS.txt`). [public.py](../tools/recomp-app/public.py) faz duas coisas na cópia antes da assinatura: regrava a seção de dados dos NROs dos ports sem a capa (o programa não é tocado) e troca, no mesmo tamanho, as cadeias que nomeiam pastas da máquina dentro dos programas (o caminho padrão da configuração nos runners dos ports, que o app nunca usa porque passa a configuração por variável de ambiente, e três `__FILE__` da SDL2). Ele para com erro se a pasta pessoal ou o nome do usuário de quem monta ainda aparecerem. Os textos de licença disponíveis no ambiente vão em `Contents/Resources/licenses/`. O app é assinado *ad hoc*: quem baixa precisa tirar a quarentena (`xattr -dr com.apple.quarantine`), como diz o README.
+
 O script copia para dentro do app o que já foi compilado; um runner que falte fica de fora e o app avisa ao abrir o jogo dele. As peças do NSP entram se o SDK do Switch, o nx-hbloader e as ferramentas de `.tools/bin` estiverem lá; sem elas o app sai sem essa opção. Do jogo, o app só leva o que os NROs dos ports já trazem (a capa embutida); disco, pacote de texturas e chaves ficam de fora.
 
 **Testar sem a janela.** O executável do app aceita os mesmos passos pela linha de comando:

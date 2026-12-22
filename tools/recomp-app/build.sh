@@ -13,6 +13,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 root=$(cd ../.. && pwd)
 out=$root/build/recomp-app
+# APP_PUBLIC=1 builds the copy that is published (build/recomp-app-public/, with a zip): no cover
+# in the ports' NROs, no folder of this machine inside the programs, the licenses of what it carries.
+public=${APP_PUBLIC:-0}
+[ "$public" != 1 ] || out=$root/build/recomp-app-public
 # Assembled and signed outside synced folders (a File Provider adds Finder metadata that codesign rejects).
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -140,6 +144,20 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+if [ "$public" = 1 ]; then
+    python3 -I "$root/tools/recomp-app/public.py" "$app/Contents"
+    lic=$res/licenses
+    mkdir -p "$lic"
+    cp "$root/LICENSE" "$lic/gc-recomp-nx, gekko-recomp, Starlet (GPL-3.0).txt"
+    cp "$root/.tools/hacBrewPack/LICENSE" "$lic/hacBrewPack.txt"
+    cp "$root/.tools/hacBrewPack/LICENSES/hactool.LICENSE" "$lic/hactool (in hacBrewPack).txt"
+    cp "$root/.tools/hacBrewPack/LICENSES/switch-tools.LICENSE" "$lic/switch-tools (elf2nso, npdmtool, nacptool, elf2nro).txt"
+    cp "$root/.tools/hacBrewPack/mbedtls/LICENSE" "$lic/mbedtls (in hacBrewPack).txt"
+    cp "$root/.tools/nx-hbloader/LICENSE.md" "$lic/nx-hbloader.txt"
+    cp "$root/.tools/sdl2/share/licenses/SDL2/LICENSE.txt" "$lic/SDL2.txt"
+    cp LICENCAS.txt "$lic/LEIA-ME.txt"
+fi
+
 xattr -cr "$app"
 # install_name_tool voids a signature: every program and library is signed again, then the app.
 for file in "$res"/bin/* "$res"/lib/*.dylib; do codesign -f -s - "$file" 2> /dev/null; done
@@ -147,5 +165,16 @@ codesign -f -s - "$app"
 mkdir -p "$out" && rm -rf "$out/GC Recomp NX.app"
 ditto "$app" "$out/GC Recomp NX.app"
 cp LEIA-ME.txt "$out/LEIA-ME.txt"   # the guide that goes beside the app
+if [ "$public" = 1 ]; then
+    cp LICENCAS.txt "$out/LICENCAS.txt"
+    pack=$(mktemp -d)
+    mkdir "$pack/GC Recomp NX"
+    ditto "$out/GC Recomp NX.app" "$pack/GC Recomp NX/GC Recomp NX.app"
+    cp "$out/LEIA-ME.txt" "$out/LICENCAS.txt" "$pack/GC Recomp NX/"
+    rm -f "$out"/*.zip
+    ditto -c -k --norsrc --keepParent "$pack/GC Recomp NX" "$out/GC-Recomp-NX-mac-arm64.zip"   # one name for every version: the README links to the latest
+    rm -rf "$pack"
+    ls -l "$out"/*.zip
+fi
 du -sh "$out/GC Recomp NX.app" | cut -f1
 echo "$out/GC Recomp NX.app"
